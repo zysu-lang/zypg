@@ -1,0 +1,803 @@
+from zypg import { Zypg }
+from zypg.rows import { Answer }
+from zypg.messages import { Messages }
+from std.os.Processes import { ExitReason }
+from zypg.queries import { Request, Statement }
+from std.os import { Loan, Mailbox, Processes, Task }
+from zypg.connection import { Cancel, Connection, Line, Work }
+
+# Free connections rest in a mailbox, the box. A caller takes one, uses it directly and gives it back.
+# When the box is empty callers wait in a line, in order. The keeper process opens connections, hears of
+# lost ones and closes everything.
+mod Pool do
+  pub struct Door do
+    keeper: Pid(Message)
+    box: Pid(Lent)
+    line: Pid(Ticket)
+  end
+
+  pub struct Hall do
+    door: Door
+    line: Pid(Ticket)
+  end
+
+  # The loan tells the keeper when the connection is lost.
+  pub struct Slot do
+    id: Int
+    loan: Loan
+    hall: Hall
+  end
+
+  pub struct Lent do
+    connection: Connection
+    slot: Slot
+  end
+
+  # `claim` is settled once, by who gives a connection or by the caller that gives up. `lost`
+  # tells that the ticket was lost.
+  pub struct Ticket do
+    to: Pid(Handed)
+    claim: Loan
+    lost: Loan
+  end
+
+  pub type Handed = {:state, Lent} | :dropped
+
+  pub struct Turn do
+    room: Mailbox(Handed)
+    claim: Loan
+  end
+
+  pub type Resting = {:state, Lent} | :stopping | :gone | :orphan
+
+  pub struct Held do
+    slot: Slot
+    cell: Pid(Resting)? = nil
+  end
+
+  pub type Said = {:opened, Hall} | {:refused, Zypg.Failure} | :closed
+
+  # The keeper never holds a connection: who opens one tells it only a `Known`.
+  pub type Message =
+    | {:want, Ticket}
+    | {:first, Known, Reply(Said)}
+    | {:opened, AnyPid, Result(Known, Zypg.Failure)}
+    | {:lost, Int}
+    | {:left, Int}
+    | {:why, Reply(Said)}
+    | {:close, Reply(Said)}
+    | {:DOWN, AnyPid, ExitReason}
+    | {:EXIT, AnyPid, ExitReason}
+
+  pub struct Known do
+    id: Int
+    cancel: Cancel.Kept
+    line: Line.Line
+  end
+
+  # `wanted` is how many callers still need a new connection. `retry_at` is the earliest
+  # time to open one after a failure.
+  pub struct
+    settings: Zypg.Settings,
+    size: Int,
+    box: Mailbox(Lent),
+    line: Mailbox(Ticket),
+    hall: Hall,
+    known: [Known] = [],
+    opening: [AnyPid] = [],
+    ids: Int = 0,
+    wanted: Int = 0,
+    failure: Zypg.Failure? = nil,
+    retry_ms: Int = 0,
+    retry_at: Int = 0
+
+  # The first connection opens here, so wrong settings fail at once. The pool ends when `owner` fails.
+  pub fn open(settings: Zypg.Settings, size: Int, owner: Pid(x)) :: Result(Door, Zypg.Failure) do
+    with {:ok, first} <- Connection.made(settings) do
+      let keeper: Pid(Message) = spawn fn -> started(settings, size) end
+
+      Processes.tie(keeper, owner)
+      case try_call(keeper, fn r -> {:first, known(first, 1), r} end, timeout: -1) do
+        {:ok, {:opened, hall}} ->
+          # The first connection must be in the box before anybody can ask for it.
+          joined(hall, first, 1)
+          {:ok, hall.door}
+
+        _ ->
+          {:error, :gone}
+      end
+    end
+  end
+
+  fn known(c: Connection, id: Int) :: Known, do: %Known{id: id, cancel: c.cancel, line: c.line}
+
+  fn joined(hall: Hall, sink c: Connection, id: Int) :: :ok do
+    given(%Lent{connection: c, slot: %Slot{id: id, loan: Loan.telling(hall.door.keeper, {:lost, id}), hall: hall}})
+  end
+
+  pub fn close(door: Door) :: :ok do
+    let _ = try_call door.keeper, fn r -> {:close, r} end, timeout: -1
+
+    :ok
+  end
+
+  fn closed?(door: Door) :: Bool, do: Processes.exit_reason(door.line) != nil
+
+  # The time of the question starts when it has a connection: the wait has its own limit.
+  pub fn asked(
+    door: Door,
+    wait_ms: Int,
+    statement: Statement,
+    within_ms: Int,
+    part: Request.Part
+  ) :: Connection.Reached do
+    with {:ok, state} <- alive(door, wait_ms) do
+      let %Lent{connection: c, slot: slot} = state
+      var mine = c
+      let done = Direct.asked(&mine, Request.made(:question, 0, statement, self(), within_ms, part: part))
+
+      freed(slot, mine, done)
+    end
+  end
+
+  # The time counts from when the step was made. A rollback does not wait for a question that is being stopped: who
+  # stops it finds the cell closed, and undoes it.
+  pub fn stepped(cell: Pid(Resting), sink q: Request) :: Connection.Reached do
+    if (q.kind == :rollback and stopping?(cell)) do
+      over(cell)
+      {:ok, Answer.new()}
+    else
+      case Processes.take(cell, 0) do
+        {:value, {:state, state}} ->
+          let %Lent{connection: c, slot: slot} = state
+          var mine = c
+
+          if (Direct.rested?(&mine)), do: done_with(cell, slot, mine, q), else: {:error, lost(cell, q)}
+
+        :empty ->
+          after_wait(cell, q)
+
+        {:value, other} ->
+          Processes.post(cell, other)
+          after_wait(cell, q)
+      end
+    end
+  end
+
+  fn after_wait(cell: Pid(Resting), sink q: Request) :: Connection.Reached do
+    with {:ok, {held, c}} <- rested(cell, q) do
+      done_with(cell, held.slot, c, late(q))
+    end
+  end
+
+  fn done_with(cell: Pid(Resting), sink slot: Slot, sink c: Connection, sink q: Request) :: Connection.Reached do
+    var mine = c
+    let done = if (q.kind == :question), do: Direct.asked(&mine, q), else: Direct.ended(&mine, q)
+
+    kept(cell, slot, mine, done)
+  end
+
+  pub fn late(sink q: Request) :: Request, do: %Request{q | within: 0}
+
+  fn stopping?(cell: Pid(Resting)) :: Bool do
+    case Processes.take(cell, 0) do
+      {:value, :stopping} ->
+        case Processes.take(cell, 0) do
+          {:value, there} ->
+            Processes.post(cell, there)
+            false
+
+          :empty ->
+            true
+        end
+
+      {:value, there} ->
+        Processes.post(cell, there)
+        false
+
+      :empty ->
+        false
+    end
+  end
+
+  pub fn lent(door: Door, wait_ms: Int) :: Result({Held, Connection}, Zypg.Failure) do
+    with {:ok, state} <- alive(door, wait_ms) do
+      let %Lent{connection: c, slot: slot} = state
+
+      {:ok, {%Held{slot: slot}, c}}
+    end
+  end
+
+  # Gives the connection back before the answer, so the next question of the caller finds it.
+  pub fn ended(sink held: Held, sink c: Connection, sink done: Direct.Done) :: Connection.Reached do
+    let %Held{slot: slot, cell: cell} = held
+
+    case cell do
+      nil -> freed(slot, c, done)
+      one -> kept(one, slot, c, done)
+    end
+  end
+
+  # Drops the connections that the server closed while they were idle.
+  fn alive(door: Door, wait_ms: Int) :: Result(Lent, Zypg.Failure) do
+    with {:ok, state} <- taken(door, wait_ms) do
+      let %Lent{connection: c, slot: slot} = state
+      var mine = c
+
+      if (Direct.rested?(&mine)), do: {:ok, %Lent{connection: mine, slot: slot}}, else: alive(door, wait_ms)
+    end
+  end
+
+  # A connection that is not given back here is lost, and the keeper closes it.
+  fn freed(sink slot: Slot, sink c: Connection, sink done: Direct.Done) :: Connection.Reached do
+    case done do
+      # The SQL began a transaction by itself: roll it back.
+      {:answered, reached, :undo} ->
+        let said = told(slot.hall.door, reached)
+
+        cleaned(slot, c)
+        said
+
+      {:answered, reached, _} ->
+        let said = told(slot.hall.door, reached)
+
+        given(%Lent{connection: c, slot: slot})
+        said
+
+      {:part, _, _} ->
+        {:error, {:protocol, "a part of a COPY that nobody asked for"}}
+
+      {:halting, w, why} ->
+        halted(%Held{slot: slot}, c, w, why)
+
+      {:broken, why} ->
+        {:error, fallen(slot.hall.door, why)}
+    end
+  end
+
+  # When the pool closes it stops the questions, so an error then means :gone.
+  fn told(door: Door, sink reached: Connection.Reached) :: Connection.Reached do
+    case reached do
+      {:error, why} -> {:error, if (closed?(door)), do: :gone, else: why}
+      fine -> fine
+    end
+  end
+
+  # The question timed out. A new process takes the connection and stops the server. The caller waits a moment for the
+  # real answer, and then gets the reason.
+  fn halted(sink held: Held, sink c: Connection, sink w: Work, why: Work.Why) :: Connection.Reached do
+    let now = Request.now_ms()
+    let wait = Int.max(1, Work.tell_at(w, why, now) - now)
+    let room: Mailbox(Connection.Reached) = Mailbox.open()
+    let mine = Mailbox.pid(room)
+    let late = Work.unanswered(w, Work.stopped(why))
+
+    if (held.cell != nil) do
+      Processes.post(held.cell, :stopping)
+      :ok
+    end
+    let _ = spawn fn -> stopped_for(mine, held, c, w, why) end
+
+    case Mailbox.take(room, wait) do
+      {:value, reached} -> reached
+      :empty -> {:error, late}
+    end
+  end
+
+  # The connection goes back before the answer, so the next question of the caller finds it.
+  fn stopped_for(
+    to: Pid(Connection.Reached),
+    sink held: Held,
+    sink c: Connection,
+    sink w: Work,
+    why: Work.Why
+  ) :: :ok do
+    var mine = c
+    let done = Direct.halted(&mine, w, why)
+
+    Processes.post(to, returned(held, mine, done))
+  end
+
+  # As `ended`, but the transaction may have ended meanwhile, and then it is rolled back.
+  fn returned(sink held: Held, sink c: Connection, sink done: Direct.Done) :: Connection.Reached do
+    let alone = held.cell != nil and Processes.exit_reason(held.cell) != nil
+
+    case done do
+      {:answered, _, _} when alone ->
+        cleaned(held.slot, %Connection{c | owner: nil})
+        {:error, :transaction_ended}
+
+      _ ->
+        ended(held, c, done)
+    end
+  end
+
+  # One that does not come out clean is dropped here, and the keeper closes it.
+  fn cleaned(sink slot: Slot, sink c: Connection) :: :ok do
+    var mine = c
+
+    if (Direct.undone?(&mine)), do: given(%Lent{connection: mine, slot: slot}), else: :ok
+  end
+
+  fn fallen(door: Door, sink why: Zypg.Failure) :: Zypg.Failure do
+    if (closed?(door) and why != :maybe_done), do: :gone, else: why
+  end
+
+  pub fn taken(door: Door, wait_ms: Int) :: Result(Lent, Zypg.Failure) do
+    case Processes.take(door.box, 0) do
+      {:value, state} -> {:ok, state}
+      :empty -> waited(door, Request.now_ms() + Int.max(1, wait_ms))
+    end
+  end
+
+  fn waited(door: Door, due: Int) :: Result(Lent, Zypg.Failure), do: served(door, ticketed(door), due)
+
+  # The steps of waiting are apart so that tests can race each one.
+  pub fn ticketed(door: Door) :: Turn do
+    let room: Mailbox(Handed) = Mailbox.open()
+    let mine = Mailbox.pid(room)
+    let claim = Loan.telling(mine, :dropped)
+
+    send door.keeper, {:want, %Ticket{to: mine, claim: claim, lost: Loan.telling(mine, :dropped)}}
+    %Turn{room: room, claim: claim}
+  end
+
+  pub fn served(door: Door, sink turn: Turn, due: Int) :: Result(Lent, Zypg.Failure) do
+    case Mailbox.take(turn.room, Int.max(0, due - Request.now_ms())) do
+      {:value, {:state, state}} -> {:ok, state}
+
+      # The pool closed, or the process that had just taken the ticket died.
+      {:value, :dropped} -> if (closed?(door)), do: {:error, :gone}, else: waited(door, due)
+
+      :empty -> left(door, turn)
+    end
+  end
+
+  # If the claim is still open nobody can give to this ticket any more. Otherwise a connection is already on its way.
+  pub fn left(door: Door, sink turn: Turn) :: Result(Lent, Zypg.Failure) do
+    if (Loan.settle(turn.claim)) do
+      # Its giver may have died before it looked at the line.
+      case Processes.take(door.box, 0) do
+        {:value, state} -> {:ok, state}
+        :empty -> {:error, refused(door)}
+      end
+    else
+      case Mailbox.take(turn.room, -1) do
+        {:value, {:state, state}} -> {:ok, state}
+        _ -> {:error, refused(door)}
+      end
+    end
+  end
+
+  fn refused(door: Door) :: Zypg.Failure do
+    case try_call(door.keeper, fn r -> {:why, r} end, timeout: -1) do
+      {:ok, {:refused, why}} -> why
+      _ -> :gone
+    end
+  end
+
+  pub fn given(sink state: Lent) :: :ok do
+    let hall = state.slot.hall
+
+    case Processes.take(hall.line, 0) do
+      {:value, ticket} ->
+        offered(ticket, state)
+
+      :empty ->
+        if (closed?(hall.door)) do
+          farewell(state)
+        else
+          # A closing pool still empties the box, until it has seen every connection.
+          Processes.post(hall.door.box, state)
+          matched(hall)
+        end
+    end
+  end
+
+  # The pool closed while this connection was out. Only its holder may use its TLS, so it says the goodbye.
+  fn farewell(sink state: Lent) :: :ok do
+    let %Lent{connection: c, slot: slot} = state
+
+    parted(c.line)
+    send slot.hall.door.keeper, {:left, slot.id}
+    let _ = Loan.settle(slot.loan)
+
+    :ok
+  end
+
+  # Without a goodbye the server logs a lost client.
+  fn parted(line: Line.Line) :: :ok do
+    let _ = Line.write(line, Messages.goodbye())
+
+    Line.close(line)
+  end
+
+  # Skips a caller that ended or gave up. There is no wait between the claim and the
+  # message, so a kill cannot split them.
+  fn offered(sink ticket: Ticket, sink state: Lent) :: :ok do
+    if (Processes.exit_reason(ticket.to) == nil and Loan.settle(ticket.claim)) do
+      let _ = Loan.settle(ticket.lost)
+
+      Processes.post(ticket.to, {:state, state})
+    else
+      given(state)
+    end
+  end
+
+  # Keeps the rule that no ticket waits while a connection is free.
+  fn matched(hall: Hall) :: :ok do
+    case Processes.take(hall.line, 0) do
+      :empty ->
+        :ok
+
+      {:value, ticket} ->
+        case Processes.take(hall.door.box, 0) do
+          {:value, state} -> offered(ticket, state)
+          :empty -> back(hall, ticket)
+        end
+    end
+  end
+
+  # The box is empty, so the ticket goes back. Then look again: a connection may have come while the ticket was out.
+  fn back(hall: Hall, sink ticket: Ticket) :: :ok do
+    if (Processes.exit_reason(ticket.to) == nil and Loan.open?(ticket.claim)) do
+      Processes.post(hall.line, ticket)
+      case Processes.take(hall.door.box, 0) do
+        {:value, state} -> given(state)
+        :empty -> :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  # The cell lives until the transaction or its process ends. If the process ends, the connection in the cell is lost,
+  # the keeper closes it, and the server rolls back.
+  pub fn begun(door: Door, wait_ms: Int, begin: String) :: Result(Pid(Resting), Zypg.Failure) do
+    with {:ok, state} <- alive(door, wait_ms) do
+      let %Lent{connection: c, slot: slot} = state
+      let owned = %Connection{c | owner: %Owner{who: self(), ticket: 1, begin: begin}}
+      let room: Mailbox(Resting) = Mailbox.open()
+      let cell = Mailbox.pid(room)
+
+      Processes.monitor(self(), cell, fn _, why -> orphaned(room, why) end)
+      Processes.post(cell, {:state, %Lent{connection: owned, slot: slot}})
+      {:ok, cell}
+    end
+  end
+
+  # The notice holds the cell open. It runs in the process that ends, which must not wait for the log.
+  fn orphaned(_room: Mailbox(Resting), why: ExitReason) :: Resting do
+    let _ = spawn fn -> Owner.ended(why) end
+
+    :orphan
+  end
+
+  fn over(cell: Pid(Resting)) :: :ok, do: Processes.mailbox_closed(Processes.pid_key(cell))
+
+  pub fn rested(cell: Pid(Resting), step: Request) :: Result({Held, Connection}, Zypg.Failure) do
+    case Processes.take(cell, if (step.due == 0), do: -1, else: Int.max(0, step.due - Request.now_ms())) do
+      {:value, {:state, state}} -> woken(cell, step, state)
+      {:value, :stopping} -> after_stop(cell, step)
+      {:value, :gone} -> {:error, lost(cell, step)}
+      {:value, :orphan} -> {:error, :transaction_ended}
+      :empty -> {:error, if (Processes.exit_reason(cell) == nil), do: :timeout, else: :transaction_ended}
+    end
+  end
+
+  fn after_stop(cell: Pid(Resting), step: Request) :: Result({Held, Connection}, Zypg.Failure) do
+    let got = rested(cell, step)
+
+    case got do
+      {:error, :timeout} ->
+        Processes.post(cell, :stopping)
+        {:error, :timeout}
+
+      _ ->
+        got
+    end
+  end
+
+  fn woken(cell: Pid(Resting), step: Request, sink state: Lent) :: Result({Held, Connection}, Zypg.Failure) do
+    let %Lent{connection: c, slot: slot} = state
+    var mine = c
+
+    if (Direct.rested?(&mine)), do: {:ok, {%Held{slot: slot, cell: cell}, mine}}, else: {:error, lost(cell, step)}
+  end
+
+  fn lost(cell: Pid(Resting), step: Request) :: Zypg.Failure do
+    if (step.kind == :question), do: Processes.post(cell, :gone), else: over(cell)
+    :gone
+  end
+
+  # If the process of the transaction died meanwhile, the connection is dropped here, and the keeper closes it.
+  fn kept(cell: Pid(Resting), sink slot: Slot, sink c: Connection, sink done: Direct.Done) :: Connection.Reached do
+    case done do
+      {:answered, reached, :kept} ->
+        cond do
+          Processes.exit_reason(cell) != nil ->
+            {:error, :transaction_ended}
+
+          # The server rolls back when it reads the goodbye.
+          closed?(slot.hall.door) ->
+            farewell(%Lent{connection: c, slot: slot})
+            Processes.post(cell, :gone)
+            {:error, :gone}
+
+          true ->
+            Processes.post(cell, {:state, %Lent{connection: c, slot: slot}})
+            reached
+        end
+
+      {:answered, reached, :undo} ->
+        let said = told(slot.hall.door, reached)
+
+        cleaned(slot, %Connection{c | owner: nil})
+        over(cell)
+        said
+
+      {:answered, reached, _} ->
+        let said = told(slot.hall.door, reached)
+
+        given(%Lent{connection: %Connection{c | owner: nil}, slot: slot})
+        over(cell)
+        said
+
+      {:halting, w, why} ->
+        halted(%Held{slot: slot, cell: cell}, c, w, why)
+
+      {:part, _, _} ->
+        Processes.post(cell, :gone)
+        {:error, {:protocol, "a part of a COPY that nobody asked for"}}
+
+      {:broken, why} ->
+        Processes.post(cell, :gone)
+        {:error, fallen(slot.hall.door, why)}
+    end
+  end
+
+  pub fn dropped(cell: Pid(Resting)) :: :ok do
+    let _ = Processes.take(cell, 0)
+
+    over(cell)
+  end
+
+  fn started(settings: Zypg.Settings, size: Int) :: :ok receives Message do
+    let box: Mailbox(Lent) = Mailbox.open()
+    let line: Mailbox(Ticket) = Mailbox.open()
+    let door = %Door{keeper: self(), box: Mailbox.pid(box), line: Mailbox.pid(line)}
+    let hall = %Hall{door: door, line: Mailbox.pid(line)}
+
+    Processes.trap_exits()
+    keeping(%Pool{settings: settings, size: Int.max(1, size), box: box, line: line, hall: hall})
+  end
+
+  fn keeping(sink p: Pool) :: :ok receives Message do
+    case next(wait_ms(p)) do
+      nil ->
+        keeping(grown(p))
+
+      # The ticket goes to the end of the line first, and then the box is checked: one may have come back meanwhile.
+      {:want, ticket} ->
+        Processes.post(p.hall.line, ticket)
+        case Processes.take(p.hall.door.box, 0) do
+          {:value, state} -> given(state)
+          :empty -> :ok
+        end
+        keeping(grown(%Pool{p | wanted: Int.min(p.size, p.wanted + 1)}))
+
+      {:first, first, r} ->
+        reply r, {:opened, p.hall}
+        keeping(adopted(p, first))
+
+      {:opened, opener, made} ->
+        keeping(grown(arrived(p, opener, made)))
+
+      {:lost, id} ->
+        keeping(grown(buried(p, id)))
+
+      {:left, _} ->
+        keeping(p)
+
+      {:why, r} ->
+        reply r, {:refused, if (p.known == [] and p.failure != nil), do: p.failure, else: :pool_full}
+        keeping(%Pool{p | wanted: Int.max(0, p.wanted - 1)})
+
+      {:DOWN, who, _} ->
+        keeping(grown(%Pool{p | opening: List.filter(p.opening, fn one -> one != who end)}))
+
+      {:close, r} ->
+        ended_all(p)
+        reply r, :closed
+        :ok
+
+      {:EXIT, _, _} ->
+        ended_all(p)
+    end
+  end
+
+  fn next(ms: Int?) :: Message? receives Message do
+    if (ms == nil) do
+      receive do
+        message -> message
+      end
+    else
+      receive do
+        message -> message
+      after
+        ms -> nil
+      end
+    end
+  end
+
+  # When to try the server again after a failure, or nil when nobody waits for that.
+  fn wait_ms(p: Pool) :: Int? do
+    let opening = List.length(p.opening)
+    let held_back = List.length(p.known) + opening < p.size and opening < p.wanted
+
+    if (held_back), do: Int.max(1, p.retry_at - Request.now_ms()), else: nil
+  end
+
+  fn adopted(sink p: Pool, sink one: Known) :: Pool do
+    %Pool{
+      p | known: [one | p.known],
+      ids: Int.max(p.ids, one.id),
+      wanted: Int.max(0, p.wanted - 1),
+      failure: nil,
+      retry_ms: 0,
+      retry_at: 0
+    }
+  end
+
+  fn arrived(sink p: Pool, opener: AnyPid, sink made: Result(Known, Zypg.Failure)) :: Pool do
+    let left = %Pool{p | opening: List.filter(p.opening, fn one -> one != opener end)}
+
+    case made do
+      {:ok, one} ->
+        adopted(left, one)
+
+      {:error, why} ->
+        let pause = Int.clamp(left.retry_ms * 2, 100, 10000)
+
+        %Pool{left | failure: why, retry_ms: pause, retry_at: Request.now_ms() + pause}
+    end
+  end
+
+  # Nobody knows what the server still does for it. Another process ends it, because that takes a while.
+  fn buried(sink p: Pool, id: Int) :: Pool do
+    case List.find(p.known, fn one -> one.id == id end) do
+      nil ->
+        p
+
+      gone ->
+        let _ = spawn fn -> undertaken(gone) end
+
+        %Pool{p | known: List.filter(p.known, fn one -> one.id != id end)}
+    end
+  end
+
+  # The line stays open until the server is ready or the time is over: closing it would not stop the question.
+  fn undertaken(gone: Known) :: :ok do
+    Cancel.finished(gone.cancel, gone.line, Request.now_ms() + Work.stop_ms())
+    parted(gone.line)
+  end
+
+  fn grown(sink p: Pool) :: Pool receives Message do
+    let opening = List.length(p.opening)
+    let room = List.length(p.known) + opening < p.size and p.retry_at <= Request.now_ms()
+
+    if (room and opening < p.wanted) do
+      let settings = p.settings
+      let hall = p.hall
+      let id = p.ids + 1
+      let opener = spawn_monitor fn -> opened(settings, hall, id) end
+
+      grown(%Pool{p | opening: [opener | p.opening], ids: id})
+    else
+      p
+    end
+  end
+
+  # The keeper must know the connection before anybody can use it, and lose it.
+  fn opened(settings: Zypg.Settings, hall: Hall, id: Int) :: :ok do
+    case Connection.made(settings) do
+      {:ok, c} ->
+        send hall.door.keeper, {:opened, self(), {:ok, known(c, id)}}
+        joined(hall, c, id)
+
+      {:error, why} ->
+        send hall.door.keeper, {:opened, self(), {:error, why}}
+        :ok
+    end
+  end
+
+  # Idle connections are closed. For busy ones the server is asked to stop, and their holders say goodbye. The pattern
+  # must name `box`: otherwise it would close here, with the connections in it.
+  fn ended_all(sink p: Pool) :: :ok receives Message do
+    let %Pool{box: box, hall: hall, known: known, opening: opening} = p
+
+    Processes.mailbox_closed(Processes.pid_key(hall.line))
+    let busy = rested_closed(hall.door.box, known)
+    let stopping = List.map(busy, fn one -> Task.async(fn -> Cancel.sent(one.cancel) end) end)
+
+    List.each(opening, fn opener -> Processes.exit_signal(opener, :shutdown) end)
+    departed(hall.door.box, busy, opening, Request.now_ms() + patience_ms())
+    let _ = Task.await_many(stopping, -1)
+
+    Mailbox.close(box)
+  end
+
+  fn patience_ms() :: Int, do: 1000
+
+  # After `due`, busy connections are closed under their holders. With TLS only the holder could say goodbye.
+  fn departed(box: Pid(Lent), sink busy: [Known], sink opening: [AnyPid], due: Int) :: :ok receives Message do
+    # One may have come back just before the line closed.
+    let left = rested_closed(box, busy)
+    let ms = due - Request.now_ms()
+
+    cond do
+      left == [] and opening == [] ->
+        :ok
+
+      left != [] and ms <= 0 ->
+        let _ = Task.await_many(List.map(left, fn one -> Task.async(fn -> taken_away(one) end) end), -1)
+
+        departed(box, [], opening, due)
+
+      true ->
+        case next(if (left == []), do: nil, else: Int.min(ms, 20)) do
+          nil ->
+            departed(box, left, opening, due)
+
+          {:left, id} ->
+            departed(box, without(left, id), opening, due)
+
+          {:lost, id} ->
+            List.each(List.filter(left, fn one -> one.id == id end), fn one -> parted(one.line) end)
+            departed(box, without(left, id), opening, due)
+
+          {:opened, _, {:ok, late}} ->
+            departed(box, [late | left], opening, due)
+
+          {:DOWN, who, _} ->
+            departed(box, left, List.filter(opening, fn one -> one != who end), due)
+
+          {:why, r} ->
+            reply r, {:refused, :gone}
+            departed(box, left, opening, due)
+
+          {:close, r} ->
+            reply r, :closed
+            departed(box, left, opening, due)
+
+          _ ->
+            departed(box, left, opening, due)
+        end
+    end
+  end
+
+  fn without(sink all: [Known], id: Int) :: [Known], do: List.filter(all, fn one -> one.id != id end)
+
+  fn taken_away(one: Known) :: :ok do
+    let _ = Cancel.sent(one.cancel)
+
+    case one.line do
+      {:plain, _} -> parted(one.line)
+      _ -> Line.close(one.line)
+    end
+  end
+
+  fn rested_closed(box: Pid(Lent), sink known: [Known]) :: [Known] do
+    case Processes.take(box, 0) do
+      :empty ->
+        known
+
+      {:value, state} ->
+        let %Lent{connection: c, slot: slot} = state
+        let _ = Loan.settle(slot.loan)
+
+        parted(c.line)
+        rested_closed(box, without(known, slot.id))
+    end
+  end
+end

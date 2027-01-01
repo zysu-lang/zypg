@@ -1,0 +1,119 @@
+from std.os import { Random }
+from std.text import { Base64 }
+from std.crypto import { Hmac, Pbkdf2, Secret, Sha256 }
+
+# SCRAM-SHA-256 (RFC 5802, RFC 7677): both sides prove that they know the password. PLUS
+# also ties it to the certificate.
+mod Scram do
+  pub struct
+    nonce: String,
+    first: String,
+    header: String = "n,,",
+    binding: Binary? = nil
+
+  # The answer of the client, and what the server must say at the end.
+  pub type Proof = {String, String}
+
+  pub fn start() :: Result(Scram, String) do
+    case Random.bytes(18) do
+      nil -> {:error, "the system gives no random bytes"}
+      bytes -> {:ok, with_nonce("", Base64.encode(bytes))}
+    end
+  end
+
+  # PostgreSQL takes the user from the startup message, so it is empty here.
+  pub fn with_nonce(user: String, nonce: String) :: Scram do
+    %Scram{nonce: nonce, first: "n=#{user},r=#{nonce}"}
+  end
+
+  # `y` tells the server that this client could bind but got no offer, so that it notices if somebody removed the offer.
+  pub fn chosen(s: Scram, offered: [String], binding: Binary?) :: Scram? do
+    let plain = List.member?(offered, "SCRAM-SHA-256")
+
+    cond do
+      binding != nil and List.member?(offered, "SCRAM-SHA-256-PLUS") ->
+        %Scram{s | header: "p=tls-server-end-point,,", binding: binding}
+
+      plain and binding != nil ->
+        %Scram{s | header: "y,,"}
+
+      plain ->
+        s
+
+      true ->
+        nil
+    end
+  end
+
+  pub fn mechanism(s: Scram) :: String, do: if (s.binding == nil), do: "SCRAM-SHA-256", else: "SCRAM-SHA-256-PLUS"
+
+  pub fn hello(s: Scram) :: String, do: s.header <> s.first
+
+  fn bound(s: Scram) :: String do
+    let header = Binary.from_string(s.header)
+
+    Base64.encode(if (s.binding == nil), do: header, else: Binary.concat(header, s.binding))
+  end
+
+  pub fn proof(s: Scram, password: String, challenge: String) :: Result(Proof, String) do
+    let parts = String.split(challenge, ",")
+
+    with {:ok, nonce} <- part(parts, "r="),
+         {:ok, salted} <- part(parts, "s="),
+         {:ok, count} <- part(parts, "i="),
+         {:ok, _} <- ours(s, nonce),
+         {:ok, salt} <- decoded(salted),
+         {:ok, rounds} <- rounds(count) do
+      let key = Pbkdf2.sha256(Binary.from_string(password), salt, rounds, 32)
+      let client = Hmac.sha256(key, Binary.from_string("Client Key"))
+      let server = Hmac.sha256(key, Binary.from_string("Server Key"))
+      let final = "c=#{bound(s)},r=#{nonce}"
+      let said = Binary.from_string("#{s.first},#{challenge},#{final}")
+      let proof = mixed(client, Hmac.sha256(Sha256.digest(client), said), 0)
+
+      {:ok, {"#{final},p=#{Base64.encode(proof)}", "v=" <> Base64.encode(Hmac.sha256(server, said))}}
+    end
+  end
+
+  pub fn proved?(said: String, expected: String) :: Bool, do: Secret.same?(said, expected)
+
+  fn part(parts: [String], name: String) :: Result(String, String) do
+    case List.find(parts, fn one -> String.starts_with?(one, name) end) do
+      nil -> {:error, "the challenge of the server has no " <> name}
+      found -> {:ok, String.slice(found, 2, String.byte_size(found) - 2)}
+    end
+  end
+
+  fn ours(s: Scram, nonce: String) :: Result(:ok, String) do
+    if (String.starts_with?(nonce, s.nonce) and String.byte_size(nonce) > String.byte_size(s.nonce)) do
+      {:ok, :ok}
+    else
+      {:error, "the challenge of the server is not an answer to this client"}
+    end
+  end
+
+  fn decoded(text: String) :: Result(Binary, String) do
+    case Base64.decode(text) do
+      nil -> {:error, "the salt of the server is not Base64"}
+      salt -> {:ok, salt}
+    end
+  end
+
+  # The server is not proven yet: few rounds are weak, and too many would keep the processor busy.
+  fn rounds(text: String) :: Result(Int, String) do
+    case String.to_int(text) do
+      count when count != nil and count >= 4096 and count <= 1000000 -> {:ok, count}
+      _ -> {:error, "the server asks for #{text} rounds of SCRAM, and from 4096 to 1000000 are taken"}
+    end
+  end
+
+  fn mixed(sink left: Binary, right: Binary, at: Int) :: Binary do
+    if (at == Binary.size(right)) do
+      left
+    else
+      let byte = Binary.at(left, at) ^^^ Binary.at(right, at)
+
+      mixed(Binary.set(left, at, byte), right, at + 1)
+    end
+  end
+end

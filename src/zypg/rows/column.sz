@@ -1,0 +1,124 @@
+from zypg import { Zypg }
+from zypg.messages import { Cursor }
+
+# The numbers are type oids, from pg_type.
+mod Column do
+  pub struct
+    name: String,
+    kind: Int
+
+  pub fn all(body: Binary) :: Result(Array(Column), Zypg.Failure) do
+    var c = Cursor.over(body)
+    let count = Cursor.int16(&c)
+
+    next(&c, count, Array.new())
+  end
+
+  fn next(inout c: Cursor, left: Int, sink found: Array(Column)) :: Result(Array(Column), Zypg.Failure) do
+    cond do
+      c.broken ->
+        {:error, {:protocol, "a RowDescription that ends too soon"}}
+
+      left <= 0 ->
+        {:ok, found}
+
+      true ->
+        let name = Cursor.text(&c)
+        let _ = Cursor.bytes(&c, 6)
+        let kind = Cursor.int32(&c)
+        let _ = Cursor.bytes(&c, 8)
+
+        next(&c, left - 1, Array.push(found, %Column{name: name, kind: kind}))
+    end
+  end
+
+  # The types that are asked for in binary. All others come as text.
+  pub fn binary?(kind: Int) :: Bool do
+    case kind do
+      19 -> true
+      25 -> true
+      1042 -> true
+      1043 -> true
+      700 -> false
+      other -> plain?(other)
+    end
+  end
+
+  pub fn plain?(kind: Int) :: Bool do
+    case kind do
+      16 -> true
+      17 -> true
+      700 -> true
+      701 -> true
+      other -> whole?(other)
+    end
+  end
+
+  pub fn whole?(kind: Int) :: Bool, do: kind == 20 or kind == 23 or kind == 21 or kind == 26
+
+  pub fn json?(kind: Int) :: Bool, do: kind == 114 or kind == 3802
+
+  # -1 when it is not known.
+  pub fn element(kind: Int) :: Int do
+    case kind do
+      1000 -> 16
+      1001 -> 17
+      1003 -> 19
+      1005 -> 21
+      1007 -> 23
+      1009 -> 25
+      1014 -> 1042
+      1015 -> 1043
+      1016 -> 20
+      1021 -> 700
+      1022 -> 701
+      1028 -> 26
+      199 -> 114
+      1115 -> 1114
+      1182 -> 1082
+      1183 -> 1083
+      1185 -> 1184
+      1187 -> 1186
+      1231 -> 1700
+      2951 -> 2950
+      3807 -> 3802
+      _ -> -1
+    end
+  end
+
+  pub fn title(kind: Int) :: String do
+    let item = element(kind)
+
+    if (item == -1), do: simple_title(kind), else: simple_title(item) <> "[]"
+  end
+
+  fn simple_title(kind: Int) :: String do
+    case kind do
+      -1 -> "of a type that is not known"
+      16 -> "bool"
+      17 -> "bytea"
+      19 -> "name"
+      20 -> "int8"
+      21 -> "int2"
+      23 -> "int4"
+      25 -> "text"
+      26 -> "oid"
+      114 -> "json"
+      700 -> "float4"
+      701 -> "float8"
+      790 -> "money"
+      1042 -> "char"
+      1043 -> "varchar"
+      1082 -> "date"
+      1083 -> "time"
+      1114 -> "timestamp"
+      1184 -> "timestamptz"
+      1186 -> "interval"
+      1266 -> "timetz"
+      1700 -> "numeric"
+      2950 -> "uuid"
+      3802 -> "jsonb"
+      other -> "the type #{other}"
+    end
+  end
+end

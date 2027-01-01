@@ -1,0 +1,10 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+
+mod Adults do
+  @Zypg.query("select id, name, age, mood from users where age >= :age and name like :name order by id")
+  pub struct
+    age: Int,
+    name: String
+  derive Encode
+end

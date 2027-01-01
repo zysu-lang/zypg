@@ -1,0 +1,372 @@
+from zypg import { Zypg }
+from zypg.messages import { Octets }
+from std.codec import { Codec, Decoder, DecodeError }
+
+# Reads a DataRow in place: fields by column name, or the only column. One decoder reads all the rows of an answer.
+mod RowDecoder do
+  # `index` is the current column, or -1. Its value has `size` bytes from `start`, and -1 is NULL. Inside an array
+  # `items` has what is left, innermost array first, and the value is `item`, always as text.
+  pub struct
+    bytes: Binary,
+    columns: Array(Column),
+    at: Int = 0,
+    stop: Int = 0,
+    index: Int = -1,
+    kind: Int = 0,
+    start: Int = 0,
+    size: Int = 0,
+    broken: Bool = false,
+    inside: Bool = false,
+    item: String = "",
+    items: [ArrayText.Items] = [],
+    word: String? = nil
+
+  pub fn new(columns: Array(Column)) :: RowDecoder, do: %RowDecoder{bytes: Binary.new(0), columns: columns}
+
+  # The body of a DataRow starts with the count of columns, in two bytes.
+  pub fn start(inout d: RowDecoder, start: Int, stop: Int) :: :ok do
+    d.at = start + 2
+    d.stop = stop
+    d.index = -1
+    d.kind = 0
+    d.broken = stop < start + 2
+    d.inside = false
+    d.items = []
+    d.word = nil
+    :ok
+  end
+
+  # False when there are no more. A value that goes past the row marks it as broken.
+  pub fn advance(inout d: RowDecoder) :: Bool do
+    let next = d.index + 1
+
+    if (next >= Array.length(d.columns)) do
+      false
+    else
+      d.index = next
+      d.kind = Array.at(d.columns, next).kind
+      d.word = nil
+      if (d.broken or d.stop - d.at < 4) do
+        ended_too_soon(&d)
+      else
+        let size = Octets.int32(d.bytes, d.at)
+
+        d.start = d.at + 4
+        if (size < -1 or size > d.stop - d.start) do
+          ended_too_soon(&d)
+        else
+          d.size = size
+          d.at = d.start + Int.max(0, size)
+          true
+        end
+      end
+    end
+  end
+
+  fn ended_too_soon(inout d: RowDecoder) :: Bool do
+    d.broken = true
+    d.size = 0
+    true
+  end
+
+  # A value that is not a record needs exactly one column. nil when it has it, or what is wrong.
+  fn alone(inout d: RowDecoder) :: DecodeError? do
+    let count = Array.length(d.columns)
+
+    cond do
+      d.index >= 0 ->
+        nil
+
+      count == 1 ->
+        advance(&d)
+        nil
+
+      true ->
+        fault("a value alone needs one column, and the row has #{count}")
+    end
+  end
+
+  # With more than one column this is not NULL: the type that is read next reports the error.
+  pub fn null?(inout d: RowDecoder) :: Bool do
+    if (d.index < 0 and Array.length(d.columns) == 1) do
+      advance(&d)
+    end
+    d.index >= 0 and d.size < 0 and not d.broken
+  end
+
+  fn absent(inout d: RowDecoder, wanted: String) :: DecodeError? do
+    let why = if (d.index >= 0), do: nil, else: alone(&d)
+
+    cond do
+      why != nil -> why
+      d.size < 0 -> fault("expected #{wanted}, found NULL")
+      d.broken -> fault("the row ends too soon")
+      true -> nil
+    end
+  end
+
+  fn written(d: RowDecoder) :: String? do
+    if (d.inside), do: d.item, else: Binary.to_string(Binary.slice(d.bytes, d.start, d.size))
+  end
+
+  pub fn text(inout d: RowDecoder, wanted: String) :: Result(String, DecodeError) do
+    case absent(&d, wanted) do
+      nil ->
+        if (Column.plain?(d.kind)) do
+          {:error, unfit(d, wanted)}
+        else
+          case written(d) do
+            nil -> {:error, fault("the text is not UTF-8")}
+            text -> {:ok, text}
+          end
+        end
+
+      why ->
+        {:error, why}
+    end
+  end
+
+  pub fn name(d: RowDecoder) :: String, do: if (d.index < 0), do: "", else: Array.at(d.columns, d.index).name
+
+  pub fn named?(d: RowDecoder, name: String) :: Bool do
+    d.index >= 0 and Array.at(d.columns, d.index).name == name
+  end
+
+  pub fn yes(inout d: RowDecoder) :: Result(Bool, DecodeError) do
+    case absent(&d, "a Bool") do
+      nil ->
+        cond do
+          d.kind != 16 or d.size != 1 -> {:error, unfit(d, "a Bool")}
+          d.inside -> {:ok, d.item == "t"}
+          true -> {:ok, Octets.byte(d.bytes, d.start) == 1}
+        end
+
+      why ->
+        {:error, why}
+    end
+  end
+
+  pub fn whole(inout d: RowDecoder) :: Result(Int, DecodeError) do
+    case absent(&d, "an Int") do
+      nil ->
+        let found = if (d.inside), do: whole_text(d), else: whole_bytes(d)
+
+        if (found == nil), do: {:error, unfit(d, "an Int")}, else: {:ok, found}
+
+      why ->
+        {:error, why}
+    end
+  end
+
+  fn whole_text(d: RowDecoder) :: Int?, do: if (Column.whole?(d.kind)), do: String.to_int(d.item), else: nil
+
+  fn whole_bytes(d: RowDecoder) :: Int? do
+    case d.kind do
+      20 when d.size == 8 -> Octets.int64(d.bytes, d.start)
+      23 when d.size == 4 -> Octets.int32(d.bytes, d.start)
+      21 when d.size == 2 -> Octets.int16(d.bytes, d.start)
+      26 when d.size == 4 -> Octets.int32(d.bytes, d.start) &&& 4294967295
+      _ -> nil
+    end
+  end
+
+  # float8 comes in binary, and float4 as text.
+  pub fn real(inout d: RowDecoder) :: Result(Float, DecodeError) do
+    case absent(&d, "a Float") do
+      nil ->
+        let found = cond do
+          d.kind == 700 or (d.kind == 701 and d.inside) -> written_real(written(d))
+          d.kind == 701 and d.size == 8 -> Float.from_bits(UInt64.wrap(Octets.int64(d.bytes, d.start)))
+          true -> nil
+        end
+
+        if (found == nil), do: {:error, unfit(d, "a Float")}, else: {:ok, found}
+
+      why ->
+        {:error, why}
+    end
+  end
+
+  pub fn raw(inout d: RowDecoder) :: Result(Binary, DecodeError) do
+    case absent(&d, "a Binary") do
+      nil ->
+        let found = cond do
+          d.kind != 17 -> nil
+          d.inside -> Hexadecimal.read(d.item)
+          true -> Binary.slice(d.bytes, d.start, d.size)
+        end
+
+        if (found == nil), do: {:error, unfit(d, "a Binary")}, else: {:ok, found}
+
+      why ->
+        {:error, why}
+    end
+  end
+
+  pub fn opened(inout d: RowDecoder) :: Result(Int?, DecodeError) do
+    case absent(&d, "a list") do
+      nil -> listed(&d)
+      why -> {:error, why}
+    end
+  end
+
+  fn listed(inout d: RowDecoder) :: Result(Int?, DecodeError) do
+    let text = written(d)
+
+    if (text == nil or (not d.inside and Column.binary?(d.kind)) or Column.json?(d.kind)) do
+      {:error, unfit(d, "a list")}
+    else
+      case ArrayText.read(text) do
+        {:error, why} ->
+          {:error, if (Column.element(d.kind) == -1 and not d.inside), do: unfit(d, "a list"), else: fault(why)}
+
+        {:ok, items} ->
+          if (not d.inside) do
+            d.kind = Column.element(d.kind)
+            d.inside = true
+          end
+          d.items = [items | d.items]
+          {:ok, List.length(items)}
+      end
+    end
+  end
+
+  pub fn next(inout d: RowDecoder) :: Bool do
+    case d.items do
+      [[item | rest] | around] ->
+        d.size = if (item == nil), do: -1, else: String.byte_size(item)
+        d.item = if (item == nil), do: "", else: item
+        d.word = nil
+        d.items = [rest | around]
+        true
+
+      [[] | around] ->
+        d.items = around
+        if (around == []) do
+          d.inside = false
+          d.kind = Array.at(d.columns, d.index).kind
+        end
+        false
+
+      [] ->
+        false
+    end
+  end
+
+  fn written_real(text: String?) :: Float? do
+    case text do
+      nil -> nil
+      "NaN" -> 0.0 / 0.0
+      "Infinity" -> 1.0 / 0.0
+      "-Infinity" -> -1.0 / 0.0
+      digits -> String.to_float(digits)
+    end
+  end
+
+  pub fn unfit(d: RowDecoder, wanted: String) :: DecodeError do
+    fault("expected #{wanted}, and the column is #{Column.title(d.kind)}")
+  end
+
+  pub fn fault(told: String) :: DecodeError, do: %DecodeError{reason: {:message, told}}
+end
+
+impl Decoder, for: RowDecoder do
+  annotations struct_note: Codec.NoNote, type_note: Codec.NoNote,
+              field_note: Zypg.Column, variant_note: Codec.NoNote
+
+  compile fn field_key(record, field, note), do: Fields.named(field, note)
+
+  compile fn variant_key(union, variant, note), do: variant.tag
+
+  fn null?(inout d), do: RowDecoder.null?(&d)
+
+  fn bool(inout d), do: RowDecoder.yes(&d)
+
+  fn int(inout d), do: RowDecoder.whole(&d)
+
+  fn uint64(inout d) do
+    with {:ok, number} <- RowDecoder.whole(&d) do
+      if (number < 0), do: {:error, RowDecoder.fault("#{number} does not fit UInt64")}, else: {:ok, UInt64.wrap(number)}
+    end
+  end
+
+  fn float(inout d), do: RowDecoder.real(&d)
+
+  fn string(inout d), do: RowDecoder.text(&d, "a String")
+
+  fn binary(inout d), do: RowDecoder.raw(&d)
+
+  fn begin_list(inout d), do: RowDecoder.opened(&d)
+
+  fn next_element(inout d), do: {:ok, RowDecoder.next(&d)}
+
+  fn begin_map(inout d), do: {:error, RowDecoder.unfit(d, "a map")}
+
+  fn next_key(inout d), do: {:ok, nil}
+
+  fn begin_record(inout d, name, note) do
+    if (d.index < 0) do
+      {:ok, :ok}
+    else
+      {:error, RowDecoder.unfit(d, if (Column.json?(d.kind)), do: "a Zypg.Json(#{name})", else: "the record #{name}")}
+    end
+  end
+
+  fn next_field(inout d), do: {:ok, RowDecoder.advance(&d)}
+
+  fn key_length(d) do
+    case d.word do
+      nil -> if (d.index < 0), do: 0, else: String.byte_size(Array.at(d.columns, d.index).name)
+      word -> String.byte_size(word)
+    end
+  end
+
+  fn key_equals?(d, key) do
+    case d.word do
+      nil -> RowDecoder.named?(d, key)
+      word -> word == key
+    end
+  end
+
+  fn key_text(d) do
+    case d.word do
+      nil -> RowDecoder.name(d)
+      word -> word
+    end
+  end
+
+  fn skip_value(inout d), do: {:ok, :ok}
+
+  fn end_record(inout d) do
+    if (d.broken), do: {:error, RowDecoder.fault("the row ends too soon")}, else: {:ok, :ok}
+  end
+
+  fn begin_variant(inout d, union, note), do: {:error, RowDecoder.unfit(d, "a value of #{union}")}
+
+  fn payload(inout d, shape, payloads, note), do: {:ok, :ok}
+
+  fn end_variant(inout d, shape, note), do: {:ok, :ok}
+
+  fn begin_enum(inout d, union, note) do
+    with {:ok, word} <- RowDecoder.text(&d, "a value of #{union}") do
+      d.word = word
+      {:ok, :ok}
+    end
+  end
+
+  fn kind(d) do
+    cond do
+      d.index < 0 -> if (Array.length(d.columns) == 1), do: :string, else: :map
+      d.size < 0 -> :null
+      true -> :string
+    end
+  end
+
+  fn number_text(inout d), do: RowDecoder.text(&d, "a number")
+
+  fn uncommon?(d), do: true
+
+  fn error(d, message), do: RowDecoder.fault(message)
+
+  fn error_for(d, reason), do: %DecodeError{reason: reason}
+end

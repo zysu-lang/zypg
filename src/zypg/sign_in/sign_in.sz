@@ -1,0 +1,224 @@
+from zypg import { Zypg }
+from zypg.connection import { Line }
+from zypg.messages import { Cursor, Fault, Frames, Messages, Wire }
+
+mod SignIn do
+  pub type Step = {:hello, Scram} | {:proving, String} | :proved
+
+  pub struct Talk do
+    line: Line.Line
+    settings: Zypg.Settings
+    due: Int
+  end
+
+  # `standby` is "on" for a replica, and `reading` when transactions only read.
+  pub struct Welcome do
+    process: Int = 0
+    secret: Binary
+    frames: Frames
+    standby: String = ""
+    reading: String = ""
+  end
+
+  # Messages must be short until the server is proven.
+  fn largest() :: Int, do: 65536
+
+  pub fn run(line: Line.Line, settings: Zypg.Settings, due: Int) :: Result(Welcome, Zypg.Failure) do
+    let talk = %Talk{line: line, settings: settings, due: due}
+
+    case started(settings) do
+      {:error, why} ->
+        refused(why)
+
+      {:ok, scram} ->
+        with {:ok, _} <- written(talk, hello(settings)) do
+          reading(talk, {:hello, scram}, %Welcome{secret: Binary.new(0), frames: Frames.new(largest())})
+        end
+    end
+  end
+
+  # A zero byte inside a name could smuggle in another setting.
+  fn started(settings: Zypg.Settings) :: Result(Scram, String) do
+    if (String.contains?(settings.user <> settings.database, "\0")) do
+      {:error, "the user or the database has a zero byte"}
+    else
+      Scram.start()
+    end
+  end
+
+  fn hello(settings: Zypg.Settings) :: String do
+    let pairs = [
+      {"user", settings.user},
+      {"database", settings.database},
+      {"client_encoding", "UTF8"},
+      {"DateStyle", "ISO"},
+      {"TimeZone", "UTC"}
+    ]
+    let body = List.reduce(pairs, Wire.int32("", 196608), fn pair, out -> paired(out, pair) end)
+
+    String.appended(Wire.int32("", String.byte_size(body) + 5), String.byte_appended(body, 0))
+  end
+
+  fn paired(sink out: String, pair: {String, String}) :: String do
+    let {name, value} = pair
+
+    Wire.text(Wire.text(out, name), value)
+  end
+
+  fn written(talk: Talk, text: String) :: Result(:ok, Zypg.Failure) do
+    with {:ok, timed} <- Line.limited(talk.line, talk.due) do
+      Line.write(timed, text)
+    end
+  end
+
+  fn reading(talk: Talk, step: Step, sink w: Welcome) :: Result(Welcome, Zypg.Failure) do
+    var frames = w.frames
+
+    with {:ok, timed} <- Line.limited(talk.line, talk.due), {:ok, bytes} <- Line.read(timed) do
+      case Frames.added(&frames, bytes) do
+        {:error, why} -> {:error, {:protocol, why}}
+        {:ok, found} -> each(talk, step, found, %Welcome{w | frames: frames})
+      end
+    end
+  end
+
+  fn each(talk: Talk, step: Step, found: [Frames.Frame], sink w: Welcome) :: Result(Welcome, Zypg.Failure) do
+    case found do
+      [] ->
+        reading(talk, step, w)
+
+      [{"R", body} | rest] ->
+        with {:ok, next} <- authenticated(talk, step, body) do
+          each(talk, next, rest, w)
+        end
+
+      [{"K", body} | rest] ->
+        each(talk, step, rest, keyed(w, body))
+
+      [{"E", body} | _] ->
+        {:error, Fault.of(body)}
+
+      [{"Z", _} | _] ->
+        if (step == :proved) do
+          {:ok, w}
+        else
+          refused("the server let us in without proving that it knows the password")
+        end
+
+      [{"S", body} | rest] ->
+        each(talk, step, rest, set(w, body))
+
+      [_ | rest] ->
+        each(talk, step, rest, w)
+    end
+  end
+
+  fn set(sink w: Welcome, body: Binary) :: Welcome do
+    var c = Cursor.over(body)
+    let name = Cursor.text(&c)
+    let value = Cursor.text(&c)
+
+    case name do
+      "in_hot_standby" -> %Welcome{w | standby: value}
+      "default_transaction_read_only" -> %Welcome{w | reading: value}
+      _ -> w
+    end
+  end
+
+  # 4 bytes in protocol 3.0, and more from 3.2 on.
+  fn keyed(sink w: Welcome, body: Binary) :: Welcome do
+    var c = Cursor.over(body)
+    let process = Cursor.int32(&c)
+
+    %Welcome{w | process: process, secret: Cursor.rest(&c)}
+  end
+
+  fn authenticated(talk: Talk, step: Step, body: Binary) :: Result(Step, Zypg.Failure) do
+    var c = Cursor.over(body)
+    let code = Cursor.int32(&c)
+    let said = Cursor.rest(&c)
+
+    case {code, step} do
+      {10, {:hello, scram}} -> greeted(talk, scram, said)
+      {11, {:hello, scram}} -> answered(talk, scram, said)
+      {12, {:proving, expected}} -> checked(said, expected)
+      {0, :proved} -> {:ok, :proved}
+      {0, _} when known?(talk.settings) -> {:ok, :proved}
+      {0, _} -> refused("the server let us in without asking for the password; it has to ask with scram-sha-256")
+      {3, _} -> refused("the server asks for the password in clear text; it has to ask with scram-sha-256")
+      {5, _} -> refused("the server asks for the password with MD5; it has to ask with scram-sha-256")
+      _ -> refused("the server asks to sign in in a way that is not scram-sha-256 (#{code})")
+    end
+  end
+
+  # On a Unix socket the system tells the server who connects, and the folder says who the server is.
+  fn known?(settings: Zypg.Settings) :: Bool, do: Line.local?(settings) and settings.password == ""
+
+  fn refused(why: String) :: {:error, Zypg.Failure}, do: {:error, {:sign_in, why}}
+
+  fn greeted(talk: Talk, scram: Scram, offered: Binary) :: Result(Step, Zypg.Failure) do
+    var c = Cursor.over(offered)
+
+    case Scram.chosen(scram, mechanisms(&c, []), Line.binding(talk.line)) do
+      nil ->
+        refused("the server does not offer SCRAM-SHA-256")
+
+      chosen ->
+        let answer = Wire.sized(Wire.text("", Scram.mechanism(chosen)), Scram.hello(chosen))
+
+        with {:ok, _} <- written(talk, Wire.message("", "p", answer)) do
+          {:ok, {:hello, chosen}}
+        end
+    end
+  end
+
+  fn mechanisms(inout c: Cursor, sink found: [String]) :: [String] do
+    let name = Cursor.text(&c)
+
+    if (name == ""), do: found, else: mechanisms(&c, [name | found])
+  end
+
+  fn answered(talk: Talk, scram: Scram, challenge: Binary) :: Result(Step, Zypg.Failure) do
+    case Scram.proof(scram, talk.settings.password, text_of(challenge)) do
+      {:error, why} ->
+        refused(why)
+
+      {:ok, {answer, expected}} ->
+        with {:ok, _} <- written(talk, Wire.message("", "p", answer)) do
+          {:ok, {:proving, expected}}
+        end
+    end
+  end
+
+  fn checked(said: Binary, expected: String) :: Result(Step, Zypg.Failure) do
+    if (Scram.proved?(text_of(said), expected)) do
+      {:ok, :proved}
+    else
+      refused("the server does not know the password")
+    end
+  end
+
+  fn text_of(bytes: Binary) :: String do
+    case Binary.to_string(bytes) do
+      nil -> ""
+      text -> text
+    end
+  end
+
+  pub fn fit(line: Line.Line, needs: Zypg.Needs, welcome: Welcome) :: Result(:ok, Zypg.Failure) do
+    let said = {welcome.standby, welcome.reading}
+    let why = cond do
+      needs == :anything or said == {"off", "off"} -> nil
+      welcome.standby == "on" or welcome.reading == "on" -> :only_reads
+      true -> {:sign_in, "the server does not say whether it takes writes"}
+    end
+
+    if (why == nil) do
+      {:ok, :ok}
+    else
+      let _ = Line.write(line, Messages.goodbye())
+
+      {:error, why}
+    end
+  end
+end

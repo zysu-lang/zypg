@@ -1,0 +1,537 @@
+from zypg import { Zypg }
+from zypg.pool import { Owner }
+from zypg.rows import { Answer, Column }
+from zypg.queries import { Parameter, Prepared, Request, Statement }
+from zypg.messages import { Cursor, Fault, Frames, Messages, Octets }
+
+# The protocol of one question. Each function updates the state and says what to do next: nothing
+# here waits or uses the socket.
+#
+# The records are large and change in place. The `:ok` after an assignment at the end of a branch avoids a copy of the
+# record as the value of the branch.
+mod Exchange do
+  # :give hands a part of a COPY to the caller. :rest waits only for the request to stop, and then comes `finished`.
+  pub type Next = {:send, String} | :hear | :give | {:stop, Work.Why} | :rest | :over | {:broken, Zypg.Failure}
+
+  # What to do with the connection after the answer: nothing, roll back, or free it before or after the answer is given.
+  pub type Left = :kept | :undo | :freed | :freed_after
+
+  # :described comes after a Flush, which has no ReadyForQuery. :lines means that the server waits for COPY lines.
+  type Heard = :more | :ready | :lines | :described | :broken
+
+  pub fn asked(inout c: Connection, inout w: Work) :: Next do
+    w.limit = c.limits.answer_bytes
+    w.state = c.state
+    case w.request.part do
+      {:next, portal, most} -> continued(&w, Messages.next(portal, most), portal)
+      {:over, portal} -> continued(&w, Messages.over(portal), portal)
+      {:many, statements, how} -> Batch.asked(&c, &w, statements, how)
+      _ -> begun(&c, &w)
+    end
+  end
+
+  fn continued(inout w: Work, sink out: String, portal: String) :: Next do
+    w.portal = portal
+    {:send, out}
+  end
+
+  fn begun(inout c: Connection, inout w: Work) :: Next do
+    case w.request.part do
+      # Always asks the server, because the table may have changed.
+      :described ->
+        unknown(&c, &w, true)
+
+      part ->
+        if (most(part) > 0) do
+          c.portals = c.portals + 1
+          w.portal = "zypg_#{c.portals}"
+          :ok
+        end
+        w.out = part == :out
+        let at = Prepared.place(c.prepared, text(w.request.statement), w.request.statement.names)
+
+        if (at < 0), do: unknown(&c, &w, false), else: known(&c, &w, at)
+    end
+  end
+
+  fn text(statement: Statement) :: String, do: if (statement.sql == nil), do: "", else: statement.sql
+
+  fn known(inout c: Connection, inout w: Work, at: Int) :: Next do
+    w.entry = Array.at(c.prepared.all, at).entry
+    w.columns = w.entry.columns
+    w.known = true
+    w.asked = true
+    if (at != c.prepared.last or Array.at(c.prepared.used, at) != c.prepared.turn) do
+      c.prepared = Prepared.turned(c.prepared, at)
+      :ok
+    end
+    valued(&c, &w)
+  end
+
+  fn unknown(inout c: Connection, inout w: Work, types: Bool) :: Next do
+    let sql = text(w.request.statement)
+
+    # A zero byte ends a text of the protocol, and the rest would be read as something else.
+    if (String.contains?(sql, "\0")) do
+      Work.failed(&w, {:parameter, "the SQL has a zero byte"})
+      finished(&c, &w)
+    else
+      let flush = c.limits.statements <= 0 and not types
+      let out = opening(&c)
+      var prepared = c.prepared
+      let name = if (types), do: "", else: Prepared.named(&prepared)
+
+      c.prepared = prepared
+      w.entry = Prepared.unknown(name)
+      w.asked = false
+      w.flush = flush
+      w.describing = flush
+      {:send, Messages.described(out, name, Statement.numbered(w.request.statement, sql), flush)}
+    end
+  end
+
+  # 0 is all of them.
+  fn most(part: Request.Part) :: Int do
+    case part do
+      {:first, count} -> count
+      _ -> 0
+    end
+  end
+
+  # Values that do not fit are never sent.
+  fn valued(inout c: Connection, inout w: Work) :: Next do
+    case Parameter.all(w.request.statement.values, w.entry.kinds) do
+      {:ok, values} ->
+        let out = opening(&c)
+        let most = most(w.request.part)
+
+        w.asked = true
+        w.flush = false
+        w.ready = false
+        if (most > 0) do
+          {:send, Messages.bound(out, Messages.ready_to_ask(w.entry, w.portal, most), values)}
+        else
+          {:send, Messages.bound(out, w.entry, values)}
+        end
+
+      {:error, why} ->
+        Work.failed(&w, why)
+        if (w.flush), do: flushed(&c, &w), else: finished(&c, &w)
+    end
+  end
+
+  # What goes before a question: statements to close, and the BEGIN of a transaction that asks for the first time.
+  pub fn opening(inout c: Connection) :: String do
+    var out = ""
+
+    if (c.prepared.leaving != []) do
+      var prepared = c.prepared
+
+      out = Prepared.farewell(&prepared)
+      c.prepared = prepared
+      :ok
+    end
+    if (c.owner == nil or c.owner.begun or c.owner.begin == nil), do: out, else: started(&c, out)
+  end
+
+  fn started(inout c: Connection, sink out: String) :: String do
+    case c.owner do
+      nil ->
+        out
+
+      owner ->
+        let begin = if (owner.begin == nil), do: "begin", else: owner.begin
+
+        c.owner = %Owner{owner | begun: true}
+        Messages.unfinished(out, begin)
+    end
+  end
+
+  pub fn arrived(inout c: Connection, sink bytes: Binary) :: Zypg.Failure? do
+    case Line.opened(c.line, bytes) do
+      {:error, why} ->
+        why
+
+      {:ok, plain} ->
+        c.frames = Frames.with_more(c.frames, plain)
+        nil
+    end
+  end
+
+  # False for an error, which means that the server is closing, or for a broken message.
+  pub fn unasked(inout c: Connection) :: Bool do
+    var frames = c.frames
+    let good = quiet(c.ears, &frames)
+
+    c.frames = frames
+    good
+  end
+
+  fn quiet(ears: [Ear], inout f: Frames) :: Bool do
+    case Frames.next(&f) do
+      0 ->
+        true
+
+      -1 ->
+        false
+
+      # E: an error.
+      69 ->
+        false
+
+      # A: a notification.
+      65 ->
+        Ear.passed(ears, Frames.body(f))
+        quiet(ears, &f)
+
+      _ ->
+        quiet(ears, &f)
+    end
+  end
+
+  pub fn poured(inout w: Work) :: Next do
+    case w.lines do
+      [] ->
+        :hear
+
+      [part | rest] ->
+        w.lines = rest
+        {:send, part}
+    end
+  end
+
+  pub fn stopped(inout w: Work, sink stop: Work.Stop) :: Next do
+    let pouring = w.lines != []
+
+    w.stop = stop
+    w.lines = []
+    if (w.batch != []), do: Batch.stopped(&w), else: if (pouring), do: {:send, Messages.no_lines()}, else: :hear
+  end
+
+  pub fn heard(inout c: Connection, inout w: Work) :: Next do
+    if (w.batch != []), do: Batch.heard(&c, &w), else: heard_of_one(&c, &w)
+  end
+
+  fn heard_of_one(inout c: Connection, inout w: Work) :: Next do
+    var frames = c.frames
+    let heard = read(c.ears, &frames, &w)
+
+    rows_kept(&w, frames)
+    c.frames = frames
+    case heard do
+      :more ->
+        going_on(&w)
+
+      # The server was waiting for lines, so it never saw the Sync of the question.
+      :lines ->
+        w.lines = []
+        poured_or_not(&w)
+
+      :described ->
+        w.describing = false
+        flushed(&c, &w)
+
+      :ready ->
+        if (w.rows != []) do
+          w.rows = List.reverse(w.rows)
+          :ok
+        end
+        # What follows is not part of this answer. An error there shows again when the socket ends.
+        if (not Frames.empty?(c.frames)) do
+          let _ = unasked(&c)
+        end
+        c.state = w.state
+        w.ready = true
+        ready(&c, &w)
+
+      :broken ->
+        {:broken, {:protocol, Frames.refused(c.frames)}}
+    end
+  end
+
+  pub fn rows_kept(inout w: Work, f: Frames) :: :ok do
+    if (w.first >= 0) do
+      w.rows = [%Answer.Part{bytes: f.bytes, start: w.first, stop: w.last} | w.rows]
+      w.first = -1
+      :ok
+    else
+      :ok
+    end
+  end
+
+  fn read(ears: [Ear], inout f: Frames, inout w: Work) :: Heard do
+    case Frames.next(&f) do
+      # D: a row.
+      68 ->
+        kept(&w, f.start - 5, f.stop)
+        read(ears, &f, &w)
+
+      # 2: the values were accepted.
+      50 ->
+        read(ears, &f, &w)
+
+      0 ->
+        :more
+
+      -1 ->
+        :broken
+
+      # Z: the server is ready.
+      90 ->
+        if (f.stop > f.start) do
+          w.state = Octets.byte(f.bytes, f.start)
+          :ok
+        end
+        :ready
+
+      # C: a command is done. Only the end of a transaction needs its name.
+      67 ->
+        w.count = Answer.counted(f.bytes, f.start, f.stop - 1)
+        if (w.request.kind != :question) do
+          w.word = first_text(Frames.body(f))
+          :ok
+        end
+        read(ears, &f, &w)
+
+      # d: a part of a COPY.
+      100 when w.out ->
+        kept(&w, f.start - 5, f.stop)
+        read(ears, &f, &w)
+
+      # G: the server wants the lines of a COPY.
+      71 ->
+        :lines
+
+      letter ->
+        rare(ears, letter, Frames.body(f), &w)
+        if (w.describing and (letter == 69 or letter == 84 or letter == 110)), do: :described, else: read(ears, &f, &w)
+    end
+  end
+
+  fn rare(ears: [Ear], letter: Int, body: Binary, inout w: Work) :: :ok do
+    case letter do
+      # E: an error.
+      69 ->
+        Work.failed(&w, Fault.of(body))
+
+      # t: the types of the parameters.
+      116 ->
+        case Answer.kinds(body) do
+          {:error, why} ->
+            Work.failed(&w, why)
+
+          {:ok, kinds} ->
+            w.kinds = kinds
+            :ok
+        end
+
+      # T: the columns.
+      84 ->
+        case Column.all(body) do
+          {:error, why} ->
+            Work.failed(&w, why)
+
+          {:ok, columns} ->
+            w.columns = columns
+            :ok
+        end
+
+      # I: the text was empty.
+      73 ->
+        Work.failed(&w, {:parameter, "the question has no SQL"})
+
+      # H: the server starts a COPY out.
+      72 ->
+        if (w.out), do: :ok, else: Work.failed(&w, copy())
+
+      # s: there are more rows than were asked for.
+      115 ->
+        w.more = true
+        :ok
+
+      # A: a notification.
+      65 ->
+        Ear.passed(ears, body)
+
+      # Notices, changed settings, and steps that were done.
+      _ ->
+        :ok
+    end
+  end
+
+  pub fn copy() :: Zypg.Failure, do: {:parameter, "COPY is not a question"}
+
+  fn first_text(body: Binary) :: String do
+    var c = Cursor.over(body)
+
+    Cursor.text(&c)
+  end
+
+  # Above the limit no row is kept, not even the earlier ones.
+  pub fn kept(inout w: Work, start: Int, stop: Int) :: :ok do
+    w.size = w.size + (stop - start - 5)
+    if (w.size > w.limit) do
+      w.rows = []
+      w.first = -1
+      :ok
+    else
+      w.first = if (w.first < 0), do: start, else: w.first
+      w.last = stop
+      :ok
+    end
+  end
+
+  fn going_on(inout w: Work) :: Next do
+    cond do
+      # A row was refused. The server reports the rest only after a Sync.
+      w.lines != [] and w.fault != nil ->
+        w.lines = []
+        {:send, Messages.ready("")}
+
+      w.stop != nil ->
+        :hear
+
+      Work.too_large?(w) ->
+        {:stop, :large}
+
+      # Nobody reads until the caller wants more, so the server waits too.
+      w.out and w.rows != [] ->
+        :give
+
+      true ->
+        :hear
+    end
+  end
+
+  fn poured_or_not(inout w: Work) :: Next do
+    case w.request.part do
+      {:lines, lines} when w.stop == nil ->
+        w.lines = lines
+        poured(&w)
+
+      {:lines, _} ->
+        {:send, Messages.no_lines()}
+
+      _ ->
+        Work.failed(&w, copy())
+        {:send, Messages.no_lines()}
+    end
+  end
+
+  fn ready(inout c: Connection, inout w: Work) :: Next do
+    cond do
+      w.stop != nil -> if (w.stop.sent), do: finished(&c, &w), else: :rest
+      w.asked or w.fault != nil or w.request.part == :described -> finished(&c, &w)
+      true -> described(&c, &w)
+    end
+  end
+
+  # After a Flush a Sync is still needed if it stops here.
+  fn flushed(inout c: Connection, inout w: Work) :: Next do
+    if (w.stop != nil or w.fault != nil) do
+      w.flush = false
+      {:send, Messages.ready("")}
+    else
+      described(&c, &w)
+    end
+  end
+
+  fn described(inout c: Connection, inout w: Work) :: Next do
+    let seen = %Prepared.Entry{w.entry | kinds: w.kinds, columns: w.columns}
+    let entry = Messages.ready_to_ask(seen, "", 0)
+    let statement = w.request.statement
+    var prepared = c.prepared
+
+    Prepared.kept(&prepared, text(statement), statement.names, entry)
+    c.prepared = prepared
+    w.entry = entry
+    valued(&c, &w)
+  end
+
+  # A known statement that is no longer valid is asked once more. Inside a transaction the error already broke it.
+  pub fn finished(inout c: Connection, inout w: Work) :: Next do
+    if (w.fault != nil and w.request.kind == :question and Work.outdated?(w)) do
+      let statement = w.request.statement
+      var prepared = c.prepared
+
+      Prepared.dropped(&prepared, text(statement), statement.names)
+      c.prepared = prepared
+      if (w.state == Answer.outside()) do
+        Work.again(&w)
+        begun(&c, &w)
+      else
+        :over
+      end
+    else
+      :over
+    end
+  end
+
+  # Also turns the answer into an error when the SQL began or ended a transaction by itself.
+  pub fn settled(inout c: Connection, inout w: Work) :: Left do
+    let outside = w.state == Answer.outside()
+
+    case c.owner do
+      nil ->
+        if (outside) do
+          :kept
+        else
+          unasked_start(&w)
+          :undo
+        end
+
+      owner ->
+        cond do
+          owner.begin == nil and outside ->
+            :freed
+
+          owner.begin == nil ->
+            c.owner = %Owner{owner | begun: true}
+            unasked_start(&w)
+            :undo
+
+          outside and owner.begun ->
+            refused(&w, {:parameter, "a transaction ends with Zypg.commit or Zypg.rollback"})
+            :freed_after
+
+          owner.dead ->
+            refused(&w, :transaction_ended)
+            :undo
+
+          true ->
+            if (owner.faults != [] or w.state == Answer.failed_transaction()) do
+              w.broken = owner.faults
+              c.owner = Owner.after_answer(owner, w.state, Work.failure(w))
+              :ok
+            end
+            :kept
+        end
+    end
+  end
+
+  pub fn ended(c: Connection, inout w: Work) :: Connection.Reached do
+    let broken = if (c.owner == nil), do: [], else: c.owner.faults
+
+    if (w.request.kind == :commit and w.fault == nil and w.word != "COMMIT") do
+      case broken do
+        [why | _] -> {:error, why}
+        [] -> {:error, :transaction_ended}
+      end
+    else
+      w.broken = broken
+      Work.reached(w)
+    end
+  end
+
+  fn refused(inout w: Work, why: Zypg.Failure) :: :ok do
+    w.fault = why
+    w.stop = nil
+    w.batch = []
+    :ok
+  end
+
+  # The SQL began or ended a transaction by itself: nothing of it stays open.
+  fn unasked_start(inout w: Work) :: :ok do
+    refused(&w, {:parameter, "a transaction starts with Zypg.transaction or Zypg.begin"})
+  end
+end

@@ -1,0 +1,54 @@
+from zypg.rows import { Column }
+
+# The server would read the text of these values as any type, and silently drop what does not fit, as the offset of a
+# timestamptz in a timestamp. So types are compared here, and a value that would change is refused.
+mod Scalar do
+  pub fn of(value: Statement.Value) :: {String, String} do
+    case value do
+      {:date, text} -> {"date", text}
+      {:time, text} -> {"time", text}
+      {:timestamp, text} -> {"timestamp", text}
+      {:timestamptz, text} -> {"timestamptz", text}
+      {:interval, text} -> {"interval", text}
+      {:uuid, text} -> {"uuid", text}
+      {:decimal, text} -> {"numeric", text}
+      _ -> {"", ""}
+    end
+  end
+
+  pub fn kept?(own: String, kind: Int) :: Bool do
+    cond do
+      Column.plain?(kind) or own == "" -> false
+
+      own == "date" and kind == 1114 -> true
+
+      # money has two digits after the point, and an interval would read the number as seconds.
+      own == "numeric" -> kind != 790 and kind != 1186
+
+      timed?(kind) -> Column.title(kind) == own
+
+      true -> true
+    end
+  end
+
+  fn timed?(kind: Int) :: Bool do
+    kind == 1082 or kind == 1083 or kind == 1114 or kind == 1184 or kind == 1266
+  end
+
+  pub fn instead(kind: Int) :: String do
+    case kind do
+      16 -> "a Bool"
+      17 -> "a Binary"
+      700 -> "a Float"
+      701 -> "a Float"
+      790 -> "a String"
+      1082 -> "a Date"
+      1083 -> "a Time"
+      1114 -> "a Timestamp"
+      1184 -> "a Timestamptz"
+      1186 -> "an Interval"
+      1266 -> "a String"
+      other -> if (Column.whole?(other)), do: "an Int", else: ""
+    end
+  end
+end

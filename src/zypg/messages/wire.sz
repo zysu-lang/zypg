@@ -1,0 +1,42 @@
+mod Wire do
+  pub fn int16(sink out: String, value: Int) :: String do
+    String.byte_appended(String.byte_appended(out, (value >>> 8) &&& 255), value &&& 255)
+  end
+
+  pub fn int32(sink out: String, value: Int) :: String do
+    if (value >= 0 and value < 256) do
+      String.byte_appended(String.appended(out, "\0\0\0"), value)
+    else
+      int16(int16(out, (value >>> 16) &&& 65535), value &&& 65535)
+    end
+  end
+
+  pub fn int64(sink out: String, value: Int) :: String do
+    if (value >= 0 and value <= 4294967295) do
+      int32(String.appended(out, "\0\0\0\0"), value)
+    else
+      int32(int32(out, (value >>> 32) &&& 4294967295), value &&& 4294967295)
+    end
+  end
+
+  pub fn text(sink out: String, value: String) :: String, do: String.byte_appended(String.appended(out, value), 0)
+
+  pub fn sized(sink out: String, value: String) :: String do
+    String.appended(int32(out, String.byte_size(value)), value)
+  end
+
+  pub fn bytes(sink out: String, value: Binary) :: String do
+    List.reduce(List.range(0, Binary.size(value)), out, fn at, made ->
+      String.byte_appended(made, UInt8.to_int(Binary.at(value, at)))
+    end)
+  end
+
+  # The size counts its own four bytes, but not the letter.
+  pub fn message(sink out: String, letter: String, body: String) :: String do
+    String.appended(headed(out, letter, String.byte_size(body)), body)
+  end
+
+  pub fn headed(sink out: String, letter: String, size: Int) :: String do
+    int32(String.appended(out, letter), size + 4)
+  end
+end

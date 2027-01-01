@@ -1,0 +1,74 @@
+from std.os import { Clock }
+
+mod Request do
+  pub type Kind = :question | :begin | :commit | :rollback
+
+  # {:first, n} gives the first rows. {:next, portal, n} goes on, and {:over, portal} closes it. {:lines, ...} and
+  # :out are the two ways of COPY.
+  pub type Part =
+    | :whole
+    | :described
+    | {:first, Int}
+    | {:next, String, Int}
+    | {:over, String}
+    | {:lines, [String]}
+    | :out
+    | :more
+    | {:many, [Statement], Together}
+
+  # After one fails: the server stops and none is kept, or each one is alone. :described only asks for types.
+  pub type Together = :together | :apart | :described
+
+  # `ticket` is the transaction, or 0. `due` is the limit, or 0. `within` is the same as a
+  # duration, to read the clock once.
+  pub struct
+    kind: Kind = :question,
+    ticket: Int = 0,
+    statement: Statement,
+    who: AnyPid,
+    due: Int,
+    within: Int = 0,
+    part: Part = :whole
+
+  # 0 is no limit.
+  pub fn made(
+    kind: Kind,
+    ticket: Int,
+    statement: Statement,
+    who: AnyPid,
+    within_ms: Int,
+    part: Part = :whole
+  ) :: Request do
+    let due = if (within_ms <= 0), do: 0, else: now_ms() + within_ms
+
+    %Request{
+      kind: kind,
+      ticket: ticket,
+      statement: statement,
+      who: who,
+      due: due,
+      within: Int.max(0, within_ms),
+      part: part
+    }
+  end
+
+  pub fn many(q: Request) :: [Statement] do
+    case q.part do
+      {:many, statements, _} -> statements
+      _ -> []
+    end
+  end
+
+  pub fn late?(q: Request, now: Int) :: Bool, do: q.due != 0 and q.due <= now
+
+  # 0 means never.
+  pub fn sooner(one: Int, two: Int) :: Int do
+    cond do
+      one == 0 -> two
+      two == 0 -> one
+      true -> Int.min(one, two)
+    end
+  end
+
+  pub fn now_ms() :: Int, do: Clock.monotonic_ns() / 1000000
+end

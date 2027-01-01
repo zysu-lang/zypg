@@ -1,0 +1,34 @@
+from zypg import { Zypg }
+from std.io import { Log }
+from zypg.rows import { Answer }
+from std.os.Processes import { ExitReason }
+
+# Who holds the connection. Until it ends, only questions with its ticket run.
+mod Owner do
+  # `begin` goes with the first question, so an empty transaction sends nothing. `faults` has only what broke it.
+  pub struct
+    who: AnyPid,
+    ticket: Int,
+    begin: String?,
+    begun: Bool = false,
+    dead: Bool = false,
+    faults: [Zypg.Failure] = []
+
+  # In the state E of the server a transaction can only be undone.
+  pub fn after_answer(o: Owner, state: Int, fault: Zypg.Failure?) :: Owner do
+    cond do
+      state != Answer.failed_transaction() -> %Owner{o | faults: []}
+      o.faults == [] and fault != nil -> %Owner{o | faults: [fault]}
+      true -> o
+    end
+  end
+
+  # A process that ended well without a commit forgot its transaction, and nobody else would notice.
+  pub fn ended(why: ExitReason) :: :ok do
+    if (why == :normal) do
+      Log.error("zypg: a transaction was undone: its process ended without Zypg.commit or Zypg.rollback")
+    else
+      :ok
+    end
+  end
+end

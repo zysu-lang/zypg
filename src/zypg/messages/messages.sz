@@ -1,0 +1,96 @@
+from zypg.rows import { Column }
+from zypg.queries import { Prepared }
+
+mod Messages do
+  # A Flush keeps the next message in the same transaction, unlike a Sync: behind PgBouncer another server could
+  # get it, without the statement.
+  pub fn described(sink out: String, name: String, sql: String, flush: Bool) :: String do
+    types_asked(out, name, sql)
+    |> Wire.message(if (flush), do: "H", else: "S", "")
+  end
+
+  pub fn types_asked(sink out: String, name: String, sql: String) :: String do
+    Wire.message(parsed(out, name, sql), "D", Wire.text("S", name))
+  end
+
+  pub fn parsed(sink out: String, name: String, sql: String) :: String do
+    Wire.message(out, "P", Wire.int16(Wire.text(Wire.text("", name), sql), 0))
+  end
+
+  # The constant bytes around the values. With `most` above 0 the server gives that many rows,
+  # and holds the rest as `portal`.
+  pub fn ready_to_ask(entry: Prepared.Entry, portal: String, most: Int) :: Prepared.Entry do
+    let count = List.length(entry.kinds)
+    let named = Wire.int16(Wire.text(Wire.text("", portal), entry.name), count)
+    let formats = List.reduce(entry.kinds, named, fn kind, out -> formatted(out, Column.whole?(kind)) end)
+    let width = Array.length(entry.columns)
+    let results = Array.reduce(entry.columns, Wire.int16("", width), fn column, out ->
+      formatted(out, Column.binary?(column.kind))
+    end)
+
+    %Prepared.Entry{
+      entry | head: Wire.int16(formats, count),
+      tail: ready(fetched(results, portal, most)),
+      results: 2 + width * 2
+    }
+  end
+
+  fn formatted(sink out: String, binary: Bool) :: String, do: Wire.int16(out, if (binary), do: 1, else: 0)
+
+  pub fn bound(sink out: String, entry: Prepared.Entry, values: String) :: String do
+    let size = String.byte_size(entry.head) + String.byte_size(values) + entry.results
+    let begun = String.appended(Wire.headed(out, "B", size), entry.head)
+
+    String.appended(String.appended(begun, values), entry.tail)
+  end
+
+  # Without the Sync, which is the last message of `tail`, so another question can follow.
+  pub fn bound_among(sink out: String, entry: Prepared.Entry, values: String) :: String do
+    let whole = bound(out, entry, values)
+
+    String.slice(whole, 0, String.byte_size(whole) - 5)
+  end
+
+  pub fn flushed(sink out: String) :: String, do: Wire.message(out, "H", "")
+
+  pub fn fetched(sink out: String, portal: String, most: Int) :: String do
+    Wire.message(out, "E", Wire.int32(Wire.text("", portal), most))
+  end
+
+  pub fn next(portal: String, most: Int) :: String, do: ready(fetched("", portal, most))
+
+  pub fn over(portal: String) :: String, do: ready(Wire.message("", "C", Wire.text("P", portal)))
+
+  pub fn command(sql: String) :: String, do: ready(unfinished("", sql))
+
+  # The usual commands are constant bytes, because they are sent so often.
+  pub fn unfinished(sink out: String, sql: String) :: String do
+    case sql do
+      "begin" -> String.appended(String.appended(out, "P\0\0\0\x0d\0begin\0\0\0"), run_once())
+      "commit" -> String.appended(String.appended(out, "P\0\0\0\x0e\0commit\0\0\0"), run_once())
+      "rollback" -> String.appended(String.appended(out, "P\0\0\0\x10\0rollback\0\0\0"), run_once())
+      other -> written(out, other)
+    end
+  end
+
+  # An empty Bind, and an Execute without a limit.
+  fn run_once() :: String, do: "B\0\0\0\x0c\0\0\0\0\0\0\0\0E\0\0\0\x09\0\0\0\0\0"
+
+  pub fn written(sink out: String, sql: String) :: String do
+    let parsed = Wire.message(out, "P", Wire.int16(Wire.text(Wire.text("", ""), sql), 0))
+    let nothing = Wire.int16(Wire.int16(Wire.int16(Wire.text(Wire.text("", ""), ""), 0), 0), 0)
+
+    fetched(Wire.message(parsed, "B", nothing), "", 0)
+  end
+
+  pub fn ready(sink out: String) :: String, do: Wire.message(out, "S", "")
+
+  pub fn lines(text: String) :: String, do: Wire.message("", "d", text)
+
+  pub fn copied() :: String, do: ready(Wire.message("", "c", ""))
+
+  # CopyFail: the server undoes the lines that it got.
+  pub fn no_lines() :: String, do: ready(Wire.message("", "f", Wire.text("", "stopped")))
+
+  pub fn goodbye() :: String, do: Wire.message("", "X", "")
+end

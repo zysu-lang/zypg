@@ -1,0 +1,9 @@
+[project]
+name = "zypg"
+version = "0.4.1"
+description = "a driver for PostgreSQL written in zysu"
+license = "Apache-2.0"
+repository = "https://github.com/zysu-lang/zypg"
+
+[dependencies]
+otel = "0.3.1"

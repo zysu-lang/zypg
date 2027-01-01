@@ -1,0 +1,219 @@
+from zypg import { Zypg }
+from std.codec import { Codec, Encode, Encoder }
+
+# What any value with Encode becomes. Only a record with @Zypg.query has a text and `names`, last one first.
+mod Statement do
+  pub type Value =
+    | {:int, Int}
+    | {:float, Float}
+    | {:text, String}
+    | {:bytes, Binary}
+    | {:bool, Bool}
+    | {:date, String}
+    | {:time, String}
+    | {:timestamp, String}
+    | {:timestamptz, String}
+    | {:interval, String}
+    | {:uuid, String}
+    | {:decimal, String}
+    | {:list, [Value]}
+    | :null
+
+  pub type Place = :outside | :inside | :alone
+
+  pub struct
+    sql: String? = nil,
+    values: [Value] = [],
+    names: [String] = [],
+    place: Place = :outside,
+    lists: [[Value]] = [],
+    fault: String? = nil,
+    # Made by Zypg.unchecked_sql.
+    unchecked: Bool = false
+
+  pub fn whole(question: q) :: Result(Statement, Zypg.Failure) when q: Encode do
+    with {:ok, made} <- encoded(question) do
+      if (made.sql == nil) do
+        {:error, {:parameter, "a question is a record with @Zypg.query, or a text and its values, which may be {}"}}
+      else
+        {:ok, made}
+      end
+    end
+  end
+
+  pub fn with_values(
+    sql: String,
+    values: q,
+    unchecked: Bool = false
+  ) :: Result(Statement, Zypg.Failure) when q: Encode do
+    with {:ok, made} <- encoded(values) do
+      if (made.sql == nil) do
+        {:ok, %Statement{sql: sql, values: made.values, unchecked: unchecked}}
+      else
+        {:error, {:parameter, "a record with @Zypg.query already has its text"}}
+      end
+    end
+  end
+
+  fn encoded(value: q) :: Result(Statement, Zypg.Failure) when q: Encode do
+    var made = %Statement{}
+
+    Encode.encode(value, &made)
+    case made.fault do
+      nil ->
+        made.values = List.reverse(made.values)
+        {:ok, made}
+
+      why ->
+        {:error, {:parameter, why}}
+    end
+  end
+
+  # Replaces names by $1, $2. The statement is still known by the original text.
+  pub fn numbered(s: Statement, sql: String) :: String do
+    if (s.names == []), do: sql, else: Question.numbered(sql, List.reverse(s.names))
+  end
+
+  pub fn put(inout e: Statement, value: Value) :: :ok do
+    e.place = if (e.place == :outside), do: :alone, else: e.place
+    case e.lists do
+      [] ->
+        e.values = [value | e.values]
+        :ok
+
+      [inner | around] ->
+        e.lists = [[value | inner] | around]
+        :ok
+    end
+  end
+
+  pub fn scalar(kind: Codec.Scalar, text: String) :: Value do
+    case kind do
+      :date -> {:date, text}
+      :time -> {:time, text}
+      :timestamp -> {:timestamp, text}
+      :timestamptz -> {:timestamptz, text}
+      :interval -> {:interval, text}
+      :uuid -> {:uuid, text}
+      :decimal -> {:decimal, text}
+    end
+  end
+
+  pub fn named(inout e: Statement, name: String) :: :ok do
+    e.names = [name | e.names]
+    :ok
+  end
+
+  # The first list holds the values, and a list inside it is an array.
+  pub fn listed(inout e: Statement) :: :ok do
+    if (e.place == :outside) do
+      e.place = :inside
+    else
+      e.lists = [[] | e.lists]
+    end
+    :ok
+  end
+
+  pub fn list_ended(inout e: Statement) :: :ok do
+    case e.lists do
+      [] ->
+        :ok
+
+      [inner | around] ->
+        e.lists = around
+        put(&e, {:list, List.reverse(inner)})
+    end
+  end
+
+  pub fn opened(inout e: Statement, what: String) :: :ok do
+    if (e.place == :outside) do
+      e.place = :inside
+      :ok
+    else
+      refused(&e, what)
+    end
+  end
+
+  pub fn quoted(name: String) :: String, do: "\"" <> String.replace(name, "\"", "\"\"") <> "\""
+
+  pub fn refused(inout e: Statement, what: String) :: :ok do
+    failed(&e, what <> " cannot be the value of a parameter")
+  end
+
+  pub fn failed(inout e: Statement, why: String) :: :ok do
+    if (e.fault == nil) do
+      e.fault = why
+    end
+    :ok
+  end
+end
+
+impl Encoder, for: Statement do
+  annotations struct_note: Zypg.Query, type_note: Codec.NoNote,
+              field_note: Codec.NoNote, variant_note: Codec.NoNote
+
+  # Fails at compile time for a record without @Zypg.query.
+  compile fn field_key(record, field, note) do
+    let _ = if (record.sql == nil), do: 1 / String.byte_size(""), else: 1
+
+    field.name
+  end
+
+  compile fn variant_key(union, variant, note), do: variant.tag
+
+  fn null(inout e), do: Statement.put(&e, :null)
+
+  fn bool(inout e, value), do: Statement.put(&e, {:bool, value})
+
+  fn int(inout e, value), do: Statement.put(&e, {:int, value})
+
+  fn uint64(inout e, value), do: Statement.put(&e, {:text, UInt64.show(value)})
+
+  fn number_text(inout e, text), do: Statement.put(&e, {:text, text})
+
+  fn float(inout e, value), do: Statement.put(&e, {:float, value})
+
+  fn string(inout e, value), do: Statement.put(&e, {:text, value})
+
+  fn binary(inout e, value), do: Statement.put(&e, {:bytes, value})
+
+  fn scalar(inout e, kind, text, common), do: Statement.put(&e, Statement.scalar(kind, text))
+
+  fn begin_list(inout e, count), do: Statement.listed(&e)
+
+  fn element(inout e, index), do: e.fault == nil
+
+  fn end_list(inout e, count), do: Statement.list_ended(&e)
+
+  fn begin_map(inout e, count), do: Statement.refused(&e, "a map")
+
+  fn map_key(inout e, key, index), do: false
+
+  fn end_map(inout e, count), do: :ok
+
+  fn begin_record(inout e, name, fields, note) do
+    Statement.opened(&e, "a record")
+    if (e.fault == nil) do
+      e.sql = note.sql
+    end
+    :ok
+  end
+
+  fn field(inout e, key, index, absent, record, note) do
+    Statement.named(&e, key)
+    true
+  end
+
+  fn end_record(inout e, note), do: :ok
+
+  fn begin_variant(inout e, key, index, shape, payloads, note, variant) do
+    Statement.refused(&e, "a union")
+    false
+  end
+
+  fn end_variant(inout e, shape, note), do: :ok
+
+  fn enum(inout e, key, index, note, variant), do: Statement.put(&e, {:text, key})
+
+  fn fail(inout e, message), do: Statement.failed(&e, message)
+end

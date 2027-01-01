@@ -1,0 +1,125 @@
+from zypg.rows import { Column }
+from zypg.messages import { Wire }
+
+# The prepared statements of this connection, by text. A known one needs no description, so it takes one trip.
+mod Prepared do
+  # `head` and `tail` are the constant bytes around the values. `results` is how much of
+  # `tail` still belongs to the Bind.
+  pub struct Entry do
+    name: String
+    kinds: [Int]
+    columns: Array(Column)
+    head: String = ""
+    tail: String = ""
+    results: Int = 0
+  end
+
+  pub struct Kept do
+    sql: String
+    names: [String]
+    entry: Entry
+  end
+
+  # `used` has the turn of the last use of each one. `last` is the place of the last one that was asked.
+  pub struct
+    limit: Int,
+    mark: String,
+    turn: Int = 0,
+    all: Array(Kept),
+    used: Array(Int),
+    last: Int = 0,
+    leaving: [String] = []
+
+  # `mark` is unique to the connection: behind PgBouncer two connections with one name would run each other's question.
+  pub fn new(limit: Int, mark: String) :: Prepared do
+    %Prepared{limit: limit, mark: mark, all: Array.new(), used: Array.new()}
+  end
+
+  pub fn unknown(name: String) :: Entry, do: %Entry{name: name, kinds: [], columns: Array.new()}
+
+  # With a limit of 0 the name is empty, and the statement lasts until the next one.
+  pub fn named(inout p: Prepared) :: String do
+    p.turn = p.turn + 1
+    if (p.limit > 0), do: "zypg_#{p.mark}_#{p.turn}", else: ""
+  end
+
+  # A program repeats its questions in order, so start at the last place.
+  pub fn place(p: Prepared, sql: String, names: [String]) :: Int do
+    among(p.all, sql, names, p.last)
+  end
+
+  pub fn among(all: Array(Kept), sql: String, names: [String], first: Int) :: Int do
+    let count = Array.length(all)
+
+    if (count == 0), do: -1, else: looked_for(all, sql, names, first, count)
+  end
+
+  fn looked_for(all: Array(Kept), sql: String, names: [String], at: Int, left: Int) :: Int do
+    cond do
+      left == 0 -> -1
+      Array.at(all, at).sql == sql and Array.at(all, at).names == names -> at
+      true -> looked_for(all, sql, names, if (at + 1 == Array.length(all)), do: 0, else: at + 1, left - 1)
+    end
+  end
+
+  pub fn turned(sink p: Prepared, at: Int) :: Prepared do
+    var mine = p
+
+    mine.last = at
+    mine.turn = mine.turn + 1
+    mine.used = Array.set(mine.used, at, mine.turn)
+    mine
+  end
+
+  # Above the limit, the one used longest ago leaves.
+  pub fn kept(inout p: Prepared, sql: String, names: [String], entry: Entry) :: :ok do
+    if (entry.name != "") do
+      dropped(&p, sql, names)
+      p.all = Array.push(p.all, %Kept{sql: sql, names: names, entry: entry})
+      p.used = Array.push(p.used, p.turn)
+      if (Array.length(p.all) > p.limit) do
+        taken_out(&p, oldest(p.used, 1, 0))
+      end
+      p.last = Array.length(p.all) - 1
+    end
+    :ok
+  end
+
+  pub fn dropped(inout p: Prepared, sql: String, names: [String]) :: :ok do
+    let at = place(p, sql, names)
+
+    if (at >= 0) do
+      taken_out(&p, at)
+    end
+    :ok
+  end
+
+  fn taken_out(inout p: Prepared, at: Int) :: :ok do
+    let gone = Array.at(p.all, at)
+
+    p.leaving = [gone.entry.name | p.leaving]
+    p.all = Array.remove(p.all, at)
+    p.used = Array.remove(p.used, at)
+    p.last = 0
+    :ok
+  end
+
+  fn oldest(used: Array(Int), at: Int, found: Int) :: Int do
+    cond do
+      at == Array.length(used) -> found
+      Array.at(used, at) < Array.at(used, found) -> oldest(used, at + 1, at)
+      true -> oldest(used, at + 1, found)
+    end
+  end
+
+  pub fn farewell(inout p: Prepared) :: String do
+    case p.leaving do
+      [] ->
+        ""
+
+      gone ->
+        p.leaving = []
+        List.reduce(gone, "", fn name, made -> Wire.message(made, "C", Wire.text("S", name)) end)
+    end
+  end
+end

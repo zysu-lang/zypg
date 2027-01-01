@@ -1,0 +1,199 @@
+from zypg import { Zypg }
+from std.net.dns import { Dns }
+from zypg.messages import { Wire }
+from zypg.queries import { Request }
+from zypg.sign_in import { CertificateHash }
+from std.net.tls import { Tls, TlsConfig, TlsStream }
+from std.net import { HappyEyeballs, Ip, TcpSocket, UnixSocket }
+
+# Only one process may use the TLS. Another may read raw bytes for it, and pass them to `opened`.
+mod Line do
+  pub type Line = {:plain, TcpSocket} | {:secure, TlsStream}
+
+  pub fn open(settings: Zypg.Settings, due: Int) :: Result(Line, Zypg.Failure) do
+    if (local?(settings)), do: beside(settings, due), else: across(settings, due)
+  end
+
+  pub fn local?(settings: Zypg.Settings) :: Bool, do: String.starts_with?(settings.host, "/")
+
+  fn beside(settings: Zypg.Settings, due: Int) :: Result(Line, Zypg.Failure) do
+    let path = "#{settings.host}/.s.PGSQL.#{settings.port}"
+
+    case UnixSocket.connect(path, left(due)) do
+      {:ok, socket} -> {:ok, {:plain, socket}}
+      {:error, {:errno, 2}} -> {:error, {:host, path}}
+      {:error, :bad_address} -> {:error, {:host, path}}
+      {:error, why} -> {:error, {:network, why}}
+    end
+  end
+
+  fn across(settings: Zypg.Settings, due: Int) :: Result(Line, Zypg.Failure) do
+    with {:ok, addresses} <- addresses(settings.host) do
+      case HappyEyeballs.connect(addresses, settings.port, left(due)) do
+        {:error, why} -> {:error, {:network, why}}
+        {:ok, socket} -> if (settings.tls == :off), do: {:ok, {:plain, socket}}, else: asked(socket, settings, due)
+      end
+    end
+  end
+
+  # Never 0, which would mean no limit.
+  fn left(due: Int) :: Int, do: Int.max(1, due - Request.now_ms())
+
+  fn addresses(host: String) :: Result([Ip.Address], Zypg.Failure) do
+    case Ip.parse(host) do
+      nil -> looked_up(host)
+      address -> {:ok, [address]}
+    end
+  end
+
+  fn looked_up(host: String) :: Result([Ip.Address], Zypg.Failure) do
+    var resolver = Dns.resolver()
+    let found = Dns.lookup_host(&resolver, host)
+
+    Dns.close(&resolver)
+    case found do
+      {:ok, addresses} -> {:ok, addresses}
+      {:error, _} -> {:error, {:host, host}}
+    end
+  end
+
+  # Reads only the byte S or N: anything after it was not sent by the owner of the certificate (CVE-2021-23222). An
+  # error here is from an unknown server, so its text is not shown (CVE-2024-10977).
+  fn asked(sink socket: TcpSocket, settings: Zypg.Settings, due: Int) :: Result(Line, Zypg.Failure) do
+    let plain = {:plain, socket}
+
+    with {:ok, timed} <- limited(plain, due), {:ok, _} <- write(timed, Wire.int32(Wire.int32("", 8), 80877103)) do
+      case TcpSocket.read(socket_of(timed), 1) do
+        {:error, why} ->
+          {:error, {:network, why}}
+
+        {:ok, said} ->
+          if (UInt8.to_int(Binary.at(said, 0)) == 83) do
+            shaken(socket_of(timed), settings, due)
+          else
+            {:error, {:sign_in, "the server does not take TLS"}}
+          end
+      end
+    end
+  end
+
+  fn shaken(sink socket: TcpSocket, settings: Zypg.Settings, due: Int) :: Result(Line, Zypg.Failure) do
+    let made = with {:ok, config} <- trusting(settings.tls) do
+      let stream = Tls.connect(socket, settings.host, Tls.with_handshake_timeout(config, left(due)))
+
+      Tls.release(config)
+      stream
+    end
+
+    case made do
+      {:ok, stream} -> {:ok, {:secure, stream}}
+      {:error, why} -> {:error, {:tls, why}}
+    end
+  end
+
+  fn trusting(tls: Zypg.Security) :: Result(TlsConfig, Tls.Error) do
+    with {:ok, config} <- Tls.client() do
+      case tls do
+        {:authority, pem} -> Tls.with_roots(config, Binary.from_string(pem))
+        _ -> {:ok, config}
+      end
+    end
+  end
+
+  pub fn socket_of(line: Line) :: TcpSocket do
+    case line do
+      {:plain, socket} -> socket
+      {:secure, stream} -> stream.socket
+    end
+  end
+
+  pub fn limited(line: Line, due: Int) :: Result(Line, Zypg.Failure), do: timed(line, left(due), left(due))
+
+  pub fn unlimited(line: Line, write_ms: Int) :: Result(Line, Zypg.Failure), do: timed(line, 0, write_ms)
+
+  fn timed(line: Line, read_ms: Int, write_ms: Int) :: Result(Line, Zypg.Failure) do
+    case line do
+      {:plain, socket} ->
+        case TcpSocket.timeouts(socket, read_ms, write_ms) do
+          {:ok, ready} -> {:ok, {:plain, ready}}
+          {:error, why} -> {:error, {:network, why}}
+        end
+
+      {:secure, stream} ->
+        case Tls.timeouts(stream, read_ms, write_ms) do
+          {:ok, ready} -> {:ok, {:secure, ready}}
+          {:error, why} -> {:error, {:tls, why}}
+        end
+    end
+  end
+
+  pub fn write(line: Line, text: String) :: Result(:ok, Zypg.Failure) do
+    case line do
+      {:plain, socket} ->
+        case TcpSocket.write(socket, text) do
+          {:ok, _} -> {:ok, :ok}
+          {:error, why} -> {:error, {:network, why}}
+        end
+
+      {:secure, stream} ->
+        case Tls.write(stream, text) do
+          {:ok, _} -> {:ok, :ok}
+          {:error, why} -> {:error, {:tls, why}}
+        end
+    end
+  end
+
+  # A read that fills the small room has more behind it, so then the larger one is used. Both
+  # leave space for the allocator.
+  pub fn room(much: Bool) :: Int, do: if (much), do: 65520, else: 8176
+
+  # `ms` is negative for no limit, and 0 takes only what has arrived.
+  pub fn received_within(socket: TcpSocket, most: Int, ms: Int) :: Result(Binary, Zypg.Failure) do
+    let got = if (ms < 0), do: TcpSocket.read(socket, most), else: TcpSocket.read_within(socket, most, ms)
+
+    case got do
+      {:ok, bytes} -> {:ok, bytes}
+      {:error, why} -> {:error, {:network, why}}
+    end
+  end
+
+  pub fn opened(line: Line, bytes: Binary) :: Result(Binary, Zypg.Failure) do
+    case line do
+      {:plain, _} ->
+        {:ok, bytes}
+
+      {:secure, stream} ->
+        case Tls.absorb(stream, bytes) do
+          {:ok, plain} -> {:ok, plain}
+          {:error, why} -> {:error, {:tls, why}}
+        end
+    end
+  end
+
+  pub fn read(line: Line) :: Result(Binary, Zypg.Failure) do
+    with {:ok, bytes} <- received_within(socket_of(line), room(false), -1) do
+      opened(line, bytes)
+    end
+  end
+
+  # The channel binding of SCRAM. nil without TLS, or when the certificate gives none.
+  pub fn binding(line: Line) :: Binary? do
+    case line do
+      {:plain, _} ->
+        nil
+
+      {:secure, stream} ->
+        case Tls.peer_certificates(stream) do
+          [first | _] -> CertificateHash.of(first)
+          [] -> nil
+        end
+    end
+  end
+
+  pub fn close(line: Line) :: :ok do
+    case line do
+      {:plain, socket} -> TcpSocket.close(socket)
+      {:secure, stream} -> Tls.close(stream)
+    end
+  end
+end

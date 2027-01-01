@@ -1,0 +1,186 @@
+from zypg import { Zypg }
+from zypg.messages import { Fault }
+from zypg.rows import { Answer, Column }
+from zypg.queries import { Prepared, Request }
+
+mod Work do
+  pub type Listener = {:to, Reply(Connection.Reached)} | :nobody
+
+  pub type Why = :late | :dead | :large
+
+  # `sent` means that the request ended, and `again` is when to repeat it if the server is still busy. At `due` the
+  # connection is lost. At `tell` the caller stops waiting.
+  pub struct Stop do
+    why: Why
+    canceller: AnyPid
+    sent: Bool = false
+    again: Int = 0
+    due: Int
+    tell: Int = 0
+  end
+
+  # One flat record: it changes in place, and a nested one would be copied each time.
+  #
+  # `due` is the limit, and 0 is none. `within` is the same as a duration, when the clock was not read yet. `known`
+  # means that the server had the statement, and `asked` that the values were sent. After a `flush` there is no
+  # ReadyForQuery. `held` is true while the caller works with a part of a COPY.
+  #
+  # Rows in the current buffer go from `first` (-1 is none) to `last`, and earlier ones are in `rows`, last
+  # first. `state` is the letter of ReadyForQuery. `broken` is what had broken the transaction. `batch` is a list
+  # so that one question stays small.
+  pub struct
+    request: Request,
+    to: Listener,
+    due: Int,
+    within: Int,
+    entry: Prepared.Entry,
+    known: Bool = false,
+    asked: Bool = true,
+    flush: Bool = false,
+    describing: Bool = false,
+    ready: Bool = false,
+    stop: Stop? = nil,
+    lines: [String] = [],
+    held: Bool = false,
+    kinds: [Int] = [],
+    columns: Array(Column),
+    rows: [Answer.Part] = [],
+    first: Int = -1,
+    last: Int = 0,
+    size: Int = 0,
+    limit: Int = 0,
+    out: Bool = false,
+    portal: String = "",
+    more: Bool = false,
+    count: Int = 0,
+    word: String = "",
+    state: Int = 73,
+    fault: Zypg.Failure? = nil,
+    broken: [Zypg.Failure] = [],
+    batch: [Batch] = []
+
+  pub fn of(sink q: Request, sink to: Listener) :: Work do
+    let due = q.due
+    let within = q.within
+
+    %Work{request: q, to: to, due: due, within: within, entry: Prepared.unknown(""), columns: Array.new()}
+  end
+
+  # How long the server has to become ready after a request to stop.
+  pub fn stop_ms() :: Int, do: 5000
+
+  pub fn heard_nothing(sink stop: Stop) :: Stop do
+    %Stop{stop | sent: true, again: Request.now_ms() + Cancel.again_ms()}
+  end
+
+  # Never while a request is on its way.
+  pub fn again?(stop: Stop, now: Int) :: Bool, do: stop.sent and stop.again <= now
+
+  pub fn stop_at(stop: Stop, first: Int) :: Int, do: if (stop.sent), do: Int.min(first, stop.again), else: first
+
+  # How long the caller waits after its limit for the real answer.
+  fn patience_ms() :: Int, do: 100
+
+  pub fn tell_at(w: Work, why: Why, now: Int) :: Int do
+    if (why == :late and w.due != 0), do: w.due + patience_ms(), else: now + patience_ms()
+  end
+
+  pub fn answered(sink to: Listener, sink reached: Connection.Reached) :: :ok do
+    case to do
+      {:to, r} -> reply r, reached
+      :nobody -> :ok
+    end
+    :ok
+  end
+
+  # After a commit was sent, only its answer can say that nothing was kept.
+  pub fn unanswered(w: Work, why: Zypg.Failure) :: Zypg.Failure do
+    if (w.request.kind == :commit), do: :maybe_done, else: why
+  end
+
+  pub fn reached(w: Work) :: Connection.Reached do
+    let why = failure(w)
+
+    cond do
+      w.batch != [] -> if (too_large?(w)), do: {:error, :answer_too_large}, else: Batch.reached(w)
+      why == nil -> {:ok, answer(w)}
+      true -> {:error, why}
+    end
+  end
+
+  fn answer(w: Work) :: Answer do
+    %Answer{columns: w.columns, rows: w.rows, portal: w.portal, more: w.more, count: w.count, broken: w.broken}
+  end
+
+  pub fn part(inout w: Work) :: Answer do
+    let given = %Answer{columns: w.columns, rows: List.reverse(w.rows), more: true}
+
+    w.rows = []
+    w.size = 0
+    w.due = 0
+    w.within = 0
+    w.held = true
+    given
+  end
+
+  # If the question finished before the stop arrived, its real answer counts.
+  pub fn failure(w: Work) :: Zypg.Failure? do
+    let why = if (w.stop == nil), do: nil, else: w.stop.why
+
+    cond do
+      w.fault != nil -> if (canceled?(w.fault) and why != nil), do: stopped(why), else: w.fault
+      too_large?(w) -> :answer_too_large
+      why != nil and not w.asked -> stopped(why)
+      true -> nil
+    end
+  end
+
+  pub fn too_large?(w: Work) :: Bool, do: w.size > w.limit
+
+  # The first failure is the one that is reported.
+  pub fn failed(inout w: Work, why: Zypg.Failure) :: :ok do
+    if (w.fault == nil) do
+      w.fault = why
+      :ok
+    else
+      :ok
+    end
+  end
+
+  pub fn again(inout w: Work) :: :ok do
+    w.known = false
+    w.ready = false
+    w.kinds = []
+    w.rows = []
+    w.first = -1
+    w.size = 0
+    w.more = false
+    w.count = 0
+    w.fault = nil
+    :ok
+  end
+
+  pub fn stopped(why: Why) :: Zypg.Failure do
+    case why do
+      :large -> :answer_too_large
+      :late -> :timeout
+      :dead -> :transaction_ended
+    end
+  end
+
+  pub fn canceled?(fault: Zypg.Failure) :: Bool do
+    case fault do
+      {:server, error} -> error.code == "57014"
+      _ -> false
+    end
+  end
+
+  # The table changed (0A000) or the server lost the statement (26000). Nothing was done, so outside a
+  # transaction it can be asked again.
+  pub fn outdated?(w: Work) :: Bool do
+    case w.fault do
+      nil -> false
+      why -> w.known and w.stop == nil and Fault.outdated?(why)
+    end
+  end
+end

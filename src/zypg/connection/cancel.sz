@@ -1,0 +1,125 @@
+from zypg import { Zypg }
+from zypg.queries import { Request }
+from zypg.messages import { Messages, Wire }
+
+# Asks the server to stop a question, by a connection of its own. The server never answers: it closes when it is done.
+mod Cancel do
+  pub struct
+    settings: Zypg.Settings,
+    process: Int,
+    secret: Binary
+
+  # In a list, so that passing a connection around copies only a pointer.
+  pub type Kept = [Cancel]
+
+  # True when the request has ended. After a false it may still arrive and stop another question, so the
+  # connection must not be used again.
+  pub fn sent(kept: Kept) :: Bool, do: List.all?(kept, fn c -> asked(c) end)
+
+  # A request that arrives before the question starts does nothing, and nobody says so: ask again after this.
+  pub fn again_ms() :: Int, do: 250
+
+  # For a connection that is given up while the server may work.
+  pub fn last(kept: Kept, line: Line.Line) :: :ok do
+    let _ = spawn fn -> sent_and_closed(kept, line) end
+
+    :ok
+  end
+
+  fn sent_and_closed(kept: Kept, line: Line.Line) :: :ok do
+    let _ = sent(kept)
+
+    Line.close(line)
+  end
+
+  # Asks the server to stop until it is ready, or until `due`. The line stays open, because PgBouncer
+  # drops the request of a client that left. It closes a portal that does not exist: no question ends with
+  # that answer, so it marks the end.
+  pub fn finished(kept: Kept, line: Line.Line, due: Int) :: :ok do
+    let _ = sent(kept)
+
+    case Line.write(line, Messages.no_lines() <> Messages.over("")) do
+      {:ok, _} -> answered(kept, line, due, Request.now_ms() + again_ms(), Binary.new(0))
+      {:error, _} -> :ok
+    end
+  end
+
+  fn answered(kept: Kept, line: Line.Line, due: Int, again: Int, tail: Binary) :: :ok do
+    let now = Request.now_ms()
+
+    cond do
+      now >= due or closed_portal?(tail) ->
+        :ok
+
+      now >= again ->
+        let _ = sent(kept)
+
+        answered(kept, line, due, Request.now_ms() + again_ms(), tail)
+
+      true ->
+        case Line.received_within(Line.socket_of(line), Line.room(true), again - now) do
+          {:error, {:network, :timeout}} ->
+            answered(kept, line, due, again, tail)
+
+          {:error, _} ->
+            :ok
+
+          {:ok, bytes} ->
+            case Line.opened(line, bytes) do
+              {:ok, plain} -> answered(kept, line, due, again, last_of(Binary.concat(tail, plain)))
+              {:error, _} -> :ok
+            end
+        end
+    end
+  end
+
+  fn last_of(bytes: Binary) :: Binary do
+    let size = Binary.size(bytes)
+
+    if (size <= 11), do: bytes, else: Binary.slice(bytes, size - 11, 11)
+  end
+
+  # CloseComplete and ReadyForQuery, without the last byte, which is the transaction state.
+  fn closed_portal?(tail: Binary) :: Bool do
+    Binary.size(tail) == 11 and Binary.slice(tail, 0, 10) == Binary.from_string("3\0\0\0\x04Z\0\0\0\x05")
+  end
+
+  fn asked(c: Cancel) :: Bool do
+    let due = Request.now_ms() + c.settings.connect_ms
+    let size = 12 + Binary.size(c.secret)
+    let head = Wire.int32(Wire.int32(Wire.int32("", size), 80877102), c.process)
+
+    case Line.open(c.settings, due) do
+      {:error, _} ->
+        true
+
+      {:ok, line} ->
+        let closed = case Line.limited(line, due) do
+          {:error, _} -> true
+          {:ok, timed} -> written_and_closed?(timed, Wire.bytes(head, c.secret), due)
+        end
+
+        Line.close(line)
+        closed
+    end
+  end
+
+  fn written_and_closed?(line: Line.Line, request: String, due: Int) :: Bool do
+    case Line.write(line, request) do
+      {:ok, _} -> closed?(line, due)
+      {:error, _} -> false
+    end
+  end
+
+  # With TLS the first bytes may be only session tickets. A read that fails before its time is the end of the line.
+  fn closed?(line: Line.Line, due: Int) :: Bool do
+    let read = Line.read(line)
+    let left = due - Request.now_ms()
+
+    case read do
+      {:ok, _} -> left > 0 and closed?(line, due)
+      {:error, {:network, :timeout}} -> false
+      {:error, _} -> left > 0
+    end
+  end
+end

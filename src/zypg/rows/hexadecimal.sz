@@ -1,0 +1,44 @@
+mod Hexadecimal do
+  pub fn written(bytes: Binary) :: String, do: digits(bytes, 0, "\\x")
+
+  fn digits(bytes: Binary, at: Int, sink out: String) :: String do
+    if (at == Binary.size(bytes)) do
+      out
+    else
+      let byte = UInt8.to_int(Binary.at(bytes, at))
+
+      digits(bytes, at + 1, String.byte_appended(String.byte_appended(out, digit(byte >>> 4)), digit(byte &&& 15)))
+    end
+  end
+
+  fn digit(value: Int) :: Int, do: if (value < 10), do: 48 + value, else: 87 + value
+
+  pub fn read(text: String) :: Binary? do
+    let size = String.byte_size(text)
+
+    if (Int.odd?(size) or not String.starts_with?(text, "\\x")), do: nil, else: bytes(text, 2, Binary.new(size / 2 - 1))
+  end
+
+  fn bytes(text: String, at: Int, sink made: Binary) :: Binary? do
+    if (at >= String.byte_size(text)) do
+      made
+    else
+      let high = value(String.byte_at(text, at))
+      let low = value(String.byte_at(text, at + 1))
+
+      if (high < 0 or low < 0) do
+        nil
+      else
+        bytes(text, at + 2, Binary.set(made, at / 2 - 1, UInt8.wrap(high * 16 + low)))
+      end
+    end
+  end
+
+  fn value(digit: Int) :: Int do
+    cond do
+      digit >= 48 and digit <= 57 -> digit - 48
+      digit >= 97 and digit <= 102 -> digit - 87
+      true -> -1
+    end
+  end
+end

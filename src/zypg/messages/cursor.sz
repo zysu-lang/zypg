@@ -1,0 +1,77 @@
+# A size that does not fit marks the cursor as broken, and then every read gives 0 or
+# nothing. Check `broken` at the end.
+mod Cursor do
+  pub struct
+    bytes: Binary,
+    at: Int = 0,
+    broken: Bool = false
+
+  pub fn over(bytes: Binary) :: Cursor, do: %Cursor{bytes: bytes}
+
+  pub fn left(c: Cursor) :: Int, do: Binary.size(c.bytes) - c.at
+
+  pub fn byte(inout c: Cursor) :: Int do
+    if (c.broken or left(c) < 1) do
+      c.broken = true
+      0
+    else
+      let found = UInt8.to_int(Binary.at(c.bytes, c.at))
+
+      c.at = c.at + 1
+      found
+    end
+  end
+
+  pub fn int16(inout c: Cursor) :: Int do
+    let high = byte(&c)
+    let whole = high * 256 + byte(&c)
+
+    if (whole > 32767), do: whole - 65536, else: whole
+  end
+
+  pub fn int32(inout c: Cursor) :: Int do
+    let high = int16(&c)
+
+    high * 65536 + (int16(&c) &&& 65535)
+  end
+
+  pub fn int64(inout c: Cursor) :: Int do
+    let high = int32(&c)
+
+    (high <<< 32) ||| (int32(&c) &&& 4294967295)
+  end
+
+  pub fn bytes(inout c: Cursor, count: Int) :: Binary do
+    if (c.broken or count < 0 or count > left(c)) do
+      c.broken = true
+      Binary.new(0)
+    else
+      let part = Binary.slice(c.bytes, c.at, count)
+
+      c.at = c.at + count
+      part
+    end
+  end
+
+  pub fn rest(inout c: Cursor) :: Binary, do: bytes(&c, left(c))
+
+  # Reads up to the zero. Invalid UTF-8 breaks the cursor.
+  pub fn text(inout c: Cursor) :: String do
+    let stop = zero_from(c.bytes, c.at)
+    let part = bytes(&c, stop - c.at)
+    let _ = byte(&c)
+
+    case Binary.to_string(part) do
+      text when text != nil and not c.broken ->
+        text
+
+      _ ->
+        c.broken = true
+        ""
+    end
+  end
+
+  fn zero_from(bytes: Binary, at: Int) :: Int do
+    if (at >= Binary.size(bytes) or UInt8.to_int(Binary.at(bytes, at)) == 0), do: at, else: zero_from(bytes, at + 1)
+  end
+end

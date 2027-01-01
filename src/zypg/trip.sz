@@ -1,0 +1,308 @@
+from zypg import { Zypg }
+from zypg.rows import { Answer, Rows }
+from std.codec import { Decode, Encode }
+from zypg.queries import { Request, Statement }
+from zypg.connection import { Connection, Exchange }
+
+# Sends many questions in one trip. They run in order, and the caller waits once.
+mod Trip do
+  pub struct Ask(t) do
+    statement: Result(Statement, Zypg.Failure)
+    read: (Answer) -> Result(t, Zypg.Failure)
+  end
+
+  # {:stopped, place, why} is the first that failed, from 1: outside a transaction nothing is kept. {:unread, place,
+  # why}: all were done, but that answer is not what was asked for. {:error, why} is the trip itself.
+  pub type Together(t) =
+    | {:ok, t}
+    | {:stopped, Int, Zypg.Failure}
+    | {:unread, Int, Zypg.Failure}
+    | {:error, Zypg.Failure}
+
+  pub fn query(type t, question: q) :: Ask([t]) when t: Decode, q: Encode, do: rows(t, Statement.whole(question))
+
+  pub fn query(type t, const sql: String, values: q) :: Ask([t]) when t: Decode, q: Encode do
+    rows(t, Statement.with_values(sql, values))
+  end
+
+  pub fn query(type t, sql: Zypg.Unchecked, values: q) :: Ask([t]) when t: Decode, q: Encode do
+    rows(t, Statement.with_values(sql.sql, values, unchecked: true))
+  end
+
+  fn rows(type t, sink statement: Result(Statement, Zypg.Failure)) :: Ask([t]) when t: Decode do
+    %Ask{statement: statement, read: fn answer -> Rows.read(t, answer.columns, answer.rows) end}
+  end
+
+  pub fn query_one(type t, question: q) :: Ask(t) when t: Decode, q: Encode, do: one(t, Statement.whole(question))
+
+  pub fn query_one(type t, const sql: String, values: q) :: Ask(t) when t: Decode, q: Encode do
+    one(t, Statement.with_values(sql, values))
+  end
+
+  pub fn query_one(type t, sql: Zypg.Unchecked, values: q) :: Ask(t) when t: Decode, q: Encode do
+    one(t, Statement.with_values(sql.sql, values, unchecked: true))
+  end
+
+  fn one(type t, sink statement: Result(Statement, Zypg.Failure)) :: Ask(t) when t: Decode do
+    %Ask{statement: statement, read: fn answer -> Rows.one(Rows.read(t, answer.columns, answer.rows)) end}
+  end
+
+  pub fn query_optional(type t, question: q) :: Ask(t?) when t: Decode, q: Encode do
+    optional(t, Statement.whole(question))
+  end
+
+  pub fn query_optional(type t, const sql: String, values: q) :: Ask(t?) when t: Decode, q: Encode do
+    optional(t, Statement.with_values(sql, values))
+  end
+
+  pub fn query_optional(type t, sql: Zypg.Unchecked, values: q) :: Ask(t?) when t: Decode, q: Encode do
+    optional(t, Statement.with_values(sql.sql, values, unchecked: true))
+  end
+
+  fn optional(type t, sink statement: Result(Statement, Zypg.Failure)) :: Ask(t?) when t: Decode do
+    %Ask{statement: statement, read: fn answer -> Rows.optional(Rows.read(t, answer.columns, answer.rows)) end}
+  end
+
+  pub fn execute(question: q) :: Ask(Int) when q: Encode, do: counted(Statement.whole(question))
+
+  pub fn execute(const sql: String, values: q) :: Ask(Int) when q: Encode do
+    counted(Statement.with_values(sql, values))
+  end
+
+  pub fn execute(sql: Zypg.Unchecked, values: q) :: Ask(Int) when q: Encode do
+    counted(Statement.with_values(sql.sql, values, unchecked: true))
+  end
+
+  fn counted(sink statement: Result(Statement, Zypg.Failure)) :: Ask(Int) do
+    %Ask{statement: statement, read: fn answer -> {:ok, answer.count} end}
+  end
+
+  # All or none: outside a transaction a failure also undoes the ones before it. `within_ms` is for all.
+  pub fn together(db: Zypg, asks: [Ask(t)], within_ms: Int? = nil) :: Together([t]) do
+    with {:ok, all} <- done(db, List.map(asks, fn ask -> ask.statement end), within_ms) do
+      each_read(asks, all, 1, [])
+    end
+  end
+
+  pub fn together(db: Zypg, asks: {Ask(a), Ask(b)}, within_ms: Int? = nil) :: Together({a, b}) do
+    let {first, second} = asks
+
+    with {:ok, all} <- done(db, [first.statement, second.statement], within_ms),
+         {:ok, one} <- read(first, all, 1),
+         {:ok, two} <- read(second, all, 2) do
+      {:ok, {one, two}}
+    end
+  end
+
+  pub fn together(db: Zypg, asks: {Ask(a), Ask(b), Ask(c)}, within_ms: Int? = nil) :: Together({a, b, c}) do
+    let {first, second, third} = asks
+
+    with {:ok, all} <- done(db, [first.statement, second.statement, third.statement], within_ms),
+         {:ok, one} <- read(first, all, 1),
+         {:ok, two} <- read(second, all, 2),
+         {:ok, three} <- read(third, all, 3) do
+      {:ok, {one, two, three}}
+    end
+  end
+
+  pub fn together(db: Zypg, asks: {Ask(a), Ask(b), Ask(c), Ask(d)}, within_ms: Int? = nil) :: Together({a, b, c, d}) do
+    let {first, second, third, fourth} = asks
+
+    with {:ok, all} <- done(db, [first.statement, second.statement, third.statement, fourth.statement], within_ms),
+         {:ok, one} <- read(first, all, 1),
+         {:ok, two} <- read(second, all, 2),
+         {:ok, three} <- read(third, all, 3),
+         {:ok, four} <- read(fourth, all, 4) do
+      {:ok, {one, two, three, four}}
+    end
+  end
+
+  # Each one is alone: a failure does not stop the others. Inside a transaction the first failure still breaks it.
+  pub fn apart(db: Zypg, asks: [Ask(t)], within_ms: Int? = nil) :: [Result(t, Zypg.Failure)] do
+    let all = each_done(db, List.map(asks, fn ask -> ask.statement end), within_ms)
+
+    List.map(List.zip(asks, all), fn pair ->
+      let {ask, answer} = pair
+
+      seen(ask, answer)
+    end)
+  end
+
+  pub fn apart(
+    db: Zypg,
+    asks: {Ask(a), Ask(b)},
+    within_ms: Int? = nil
+  ) :: {Result(a, Zypg.Failure), Result(b, Zypg.Failure)} do
+    let {first, second} = asks
+    let all = each_done(db, [first.statement, second.statement], within_ms)
+
+    {seen(first, answer(all, 1)), seen(second, answer(all, 2))}
+  end
+
+  pub fn apart(
+    db: Zypg,
+    asks: {Ask(a), Ask(b), Ask(c)},
+    within_ms: Int? = nil
+  ) :: {Result(a, Zypg.Failure), Result(b, Zypg.Failure), Result(c, Zypg.Failure)} do
+    let {first, second, third} = asks
+    let all = each_done(db, [first.statement, second.statement, third.statement], within_ms)
+
+    {seen(first, answer(all, 1)), seen(second, answer(all, 2)), seen(third, answer(all, 3))}
+  end
+
+  pub fn apart(
+    db: Zypg,
+    asks: {Ask(a), Ask(b), Ask(c), Ask(d)},
+    within_ms: Int? = nil
+  ) :: {Result(a, Zypg.Failure), Result(b, Zypg.Failure), Result(c, Zypg.Failure), Result(d, Zypg.Failure)} do
+    let {first, second, third, fourth} = asks
+    let all = each_done(db, [first.statement, second.statement, third.statement, fourth.statement], within_ms)
+
+    {
+      seen(first, answer(all, 1)),
+      seen(second, answer(all, 2)),
+      seen(third, answer(all, 3)),
+      seen(fourth, answer(all, 4))
+    }
+  end
+
+  pub fn execute_many(
+    db: Zypg,
+    const sql: String,
+    values: [q],
+    within_ms: Int? = nil
+  ) :: Together([Int]) when q: Encode do
+    together(db, List.map(values, fn one -> counted(Statement.with_values(sql, one)) end), within_ms: within_ms)
+  end
+
+  pub fn execute_many(db: Zypg, questions: [q], within_ms: Int? = nil) :: Together([Int]) when q: Encode do
+    together(db, List.map(questions, fn one -> counted(Statement.whole(one)) end), within_ms: within_ms)
+  end
+
+  # A question that is wrong here is reported before anything is sent.
+  fn done(db: Zypg, statements: [Result(Statement, Zypg.Failure)], within_ms: Int?) :: Together([Connection.Reached]) do
+    let checked = List.map(statements, fn one -> checked(one) end)
+
+    case first_failure(checked, 1) do
+      {place, why} ->
+        {:stopped, place, why}
+
+      nil ->
+        with {:ok, answer} <- asked(db, good(checked), :together, within_ms) do
+          stopped_or_all(answer.all, List.map(answer.all, fn one -> reached_of(one) end))
+        end
+    end
+  end
+
+  fn stopped_or_all(placed: [Answer.Placed], all: [Connection.Reached]) :: Together([Connection.Reached]) do
+    case placed do
+      [] -> {:ok, all}
+      [{place, {:error, why}} | _] -> {:stopped, place, why}
+      [_ | rest] -> stopped_or_all(rest, all)
+    end
+  end
+
+  fn reached_of(one: Answer.Placed) :: Connection.Reached do
+    let {_, reached} = one
+
+    reached
+  end
+
+  fn first_failure(checked: [Result(Statement, Zypg.Failure)], place: Int) :: {Int, Zypg.Failure}? do
+    case checked do
+      [] -> nil
+      [{:error, why} | _] -> {place, why}
+      [_ | rest] -> first_failure(rest, place + 1)
+    end
+  end
+
+  fn good(checked: [Result(Statement, Zypg.Failure)]) :: [Statement] do
+    List.flat_map(checked, fn one ->
+      case one do
+        {:ok, statement} -> [statement]
+        {:error, _} -> []
+      end
+    end)
+  end
+
+  # A zero byte ends a text of the protocol, and a COPY would read the next messages as its lines.
+  fn checked(statement: Result(Statement, Zypg.Failure)) :: Result(Statement, Zypg.Failure) do
+    with {:ok, one} <- statement do
+      let sql = if (one.sql == nil), do: "", else: one.sql
+
+      cond do
+        String.contains?(sql, "\0") -> {:error, {:parameter, "the SQL has a zero byte"}}
+        String.starts_with?(String.lower(String.trim_start(sql)), "copy") -> {:error, Exchange.copy()}
+        true -> {:ok, one}
+      end
+    end
+  end
+
+  fn each_done(db: Zypg, statements: [Result(Statement, Zypg.Failure)], within_ms: Int?) :: [Connection.Reached] do
+    let checked = List.map(statements, fn one -> checked(one) end)
+
+    case asked(db, good(checked), :apart, within_ms) do
+      {:ok, answer} -> spread(checked, List.map(answer.all, fn one -> reached_of(one) end))
+      {:error, why} -> List.map(checked, fn one -> instead(one, why) end)
+    end
+  end
+
+  fn spread(checked: [Result(Statement, Zypg.Failure)], answers: [Connection.Reached]) :: [Connection.Reached] do
+    case {checked, answers} do
+      {[{:error, why} | rest], _} -> [{:error, why} | spread(rest, answers)]
+      {[_ | rest], [first | others]} -> [first | spread(rest, others)]
+      _ -> []
+    end
+  end
+
+  fn instead(one: Result(Statement, Zypg.Failure), why: Zypg.Failure) :: Connection.Reached do
+    case one do
+      {:error, wrong} -> {:error, wrong}
+      {:ok, _} -> {:error, why}
+    end
+  end
+
+  fn asked(db: Zypg, statements: [Statement], how: Request.Together, within_ms: Int?) :: Connection.Reached do
+    let limit = if (within_ms == nil), do: db.answer_ms, else: within_ms
+
+    if (statements == []) do
+      {:ok, Answer.new()}
+    else
+      Zypg.reached(db, :question, %Statement{}, limit, part: {:many, statements, how})
+    end
+  end
+
+  fn each_read(asks: [Ask(t)], all: [Connection.Reached], place: Int, sink done: [t]) :: Together([t]) do
+    case {asks, all} do
+      {[ask | rest], [answer | others]} ->
+        case seen(ask, answer) do
+          {:ok, value} -> each_read(rest, others, place + 1, [value | done])
+          {:error, why} -> {:unread, place, why}
+        end
+
+      _ ->
+        {:ok, List.reverse(done)}
+    end
+  end
+
+  fn read(ask: Ask(t), all: [Connection.Reached], place: Int) :: {:ok, t} | {:unread, Int, Zypg.Failure} do
+    case seen(ask, answer(all, place)) do
+      {:ok, value} -> {:ok, value}
+      {:error, why} -> {:unread, place, why}
+    end
+  end
+
+  fn seen(ask: Ask(t), answer: Connection.Reached) :: Result(t, Zypg.Failure) do
+    with {:ok, found} <- answer do
+      let read = ask.read
+
+      read(found)
+    end
+  end
+
+  fn answer(all: [Connection.Reached], place: Int) :: Connection.Reached do
+    let found = List.at(all, place - 1)
+
+    if (found == nil), do: {:error, :gone}, else: found
+  end
+end

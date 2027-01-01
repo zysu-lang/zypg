@@ -1,0 +1,397 @@
+from zypg import { Zypg }
+from std.net import { Ip }
+from std.io import { File }
+
+# Reads postgres://user:password@host:port/database?name=value (RFC 3986). An error never shows a piece of the address:
+# a sign that was not escaped may put a part of the password anywhere.
+mod Address do
+  pub type Text = Result(String, Zypg.Failure)
+  pub type Settings = Result(Zypg.Settings, Zypg.Failure)
+
+  fn wrong(why: String) :: {:error, Zypg.Failure}, do: {:error, {:parameter, "the address of the server: " <> why}}
+
+  pub fn read(address: String) :: Settings do
+    let rest = after_scheme(address)
+
+    cond do
+      rest == nil -> wrong("it starts with postgres:// or postgresql://")
+      String.contains?(rest, "#") -> wrong("a # in it is written %23")
+      true -> parted(rest)
+    end
+  end
+
+  fn after_scheme(address: String) :: String? do
+    let short = String.strip_prefix(address, "postgres://")
+
+    if (short == nil), do: String.strip_prefix(address, "postgresql://"), else: short
+  end
+
+  # An @ after the first / or ? usually means a password with an unescaped sign.
+  fn parted(rest: String) :: Settings do
+    let stop = first_of(rest, 0)
+    let place = String.slice(rest, 0, stop)
+    let left = String.slice(rest, stop, String.byte_size(rest) - stop)
+    let {path, query} = cut(left, "?")
+
+    if (String.contains?(left, "@")) do
+      wrong("a /, a ? and an @ in the user, the password or a setting are written %2F, %3F and %40")
+    else
+      with {:ok, {user, password, hosts}} <- who(place),
+           {:ok, name} <- plain(user),
+           {:ok, secret} <- plain(password),
+           {:ok, database} <- plain(after_slash(path)),
+           {:ok, pairs} <- pairs(query),
+           {:ok, servers} <- hosts_of(hosts, pairs) do
+        let base = if (database == ""), do: name, else: database
+
+        case servers do
+          _ when name == "" -> wrong("it has no user")
+          [first | others] -> set(made(first, others, {name, secret, base}), pairs)
+          [] -> no_host()
+        end
+      end
+    end
+  end
+
+  fn no_host() :: {:error, Zypg.Failure}, do: wrong("it has no host")
+
+  fn made(first: Zypg.Host, others: [Zypg.Host], who: {String, String, String}) :: Zypg.Settings do
+    let {user, password, database} = who
+
+    %Zypg.Settings{
+      host: first.name,
+      port: first.port,
+      others: others,
+      user: user,
+      password: password,
+      database: database
+    }
+  end
+
+  fn first_of(text: String, at: Int) :: Int do
+    let ended = at >= String.byte_size(text)
+
+    if (ended or String.matches_at?(text, at, "/") or String.matches_at?(text, at, "?")) do
+      at
+    else
+      first_of(text, at + 1)
+    end
+  end
+
+  fn after_slash(path: String) :: String do
+    let database = String.strip_prefix(path, "/")
+
+    if (database == nil), do: "", else: database
+  end
+
+  fn cut(text: String, mark: String) :: {String, String} do
+    case String.split_once(text, mark) do
+      nil -> {text, ""}
+      both -> both
+    end
+  end
+
+  fn who(place: String) :: Result({String, String, String}, Zypg.Failure) do
+    case String.split(place, "@") do
+      [hosts] ->
+        {:ok, {"", "", hosts}}
+
+      [user, hosts] ->
+        let {name, password} = cut(user, ":")
+
+        if (String.contains?(password, ":")) do
+          wrong("a : in the password is written %3A")
+        else
+          {:ok, {name, password, hosts}}
+        end
+
+      _ ->
+        wrong("an @ in the user or the password is written %40")
+    end
+  end
+
+  fn plain(text: String) :: Text do
+    let made = decoded(text, 0, "")
+    let good = if (made == nil), do: nil, else: Binary.to_string(Binary.from_string(made))
+
+    if (good == nil or String.contains?(good, "\0")) do
+      wrong("a % is followed by two digits of a byte, as in %25, and all of them make a text")
+    else
+      {:ok, good}
+    end
+  end
+
+  fn decoded(text: String, at: Int, sink made: String) :: String? do
+    cond do
+      at >= String.byte_size(text) ->
+        made
+
+      String.matches_at?(text, at, "%") ->
+        let byte = if (at + 3 > String.byte_size(text)), do: -1, else: hexadecimal(text, at + 1)
+
+        if (byte < 0), do: nil, else: decoded(text, at + 3, String.byte_appended(made, byte))
+
+      true ->
+        decoded(text, at + 1, String.byte_appended(made, String.byte_at(text, at)))
+    end
+  end
+
+  fn hexadecimal(text: String, at: Int) :: Int do
+    let high = digit(String.byte_at(text, at))
+    let low = digit(String.byte_at(text, at + 1))
+
+    if (high < 0 or low < 0), do: -1, else: high * 16 + low
+  end
+
+  fn digit(byte: Int) :: Int do
+    cond do
+      Int.between?(byte, 48, 57) -> byte - 48
+      Int.between?(byte, 65, 70) -> byte - 55
+      Int.between?(byte, 97, 102) -> byte - 87
+      true -> -1
+    end
+  end
+
+  fn pairs(query: String) :: Result([{String, String}], Zypg.Failure) do
+    let all = if (query == ""), do: [], else: String.split(query, "&")
+
+    each_pair(all, [])
+  end
+
+  fn each_pair(all: [String], sink done: [{String, String}]) :: Result([{String, String}], Zypg.Failure) do
+    case all do
+      [] ->
+        {:ok, List.reverse(done)}
+
+      [first | rest] ->
+        let {name, value} = cut(first, "=")
+
+        with {:ok, good} <- plain(value) do
+          if (List.any?(done, fn one -> named?(one, name) end)) do
+            wrong("the setting #{shown(name)} is there twice")
+          else
+            each_pair(rest, [{name, good} | done])
+          end
+        end
+    end
+  end
+
+  fn named?(pair: {String, String}, name: String) :: Bool do
+    let {own, _} = pair
+
+    own == name
+  end
+
+  fn value(pairs: [{String, String}], name: String) :: String? do
+    case List.find(pairs, fn one -> named?(one, name) end) do
+      nil -> nil
+      {_, found} -> found
+    end
+  end
+
+  fn shown(name: String) :: String do
+    let word = name != "" and String.byte_size(name) <= 40 and worded?(name, 0)
+
+    if (word), do: name, else: "with a strange name"
+  end
+
+  fn worded?(name: String, at: Int) :: Bool do
+    if (at == String.byte_size(name)) do
+      true
+    else
+      let byte = String.byte_at(name, at)
+
+      (Int.between?(byte, 97, 122) or byte == 95) and worded?(name, at + 1)
+    end
+  end
+
+  # The host may also come as the settings `host` and `port`, which is usual for a socket folder.
+  fn hosts_of(hosts: String, pairs: [{String, String}]) :: Result([Zypg.Host], Zypg.Failure) do
+    let given = value(pairs, "host")
+    let port = value(pairs, "port")
+
+    cond do
+      hosts != "" and (given != nil or port != nil) ->
+        wrong("the host and the port are given twice, before the / and after the ?")
+
+      hosts != "" ->
+        each_host(String.split(hosts, ","), [])
+
+      given == nil or given == "" ->
+        no_host()
+
+      port == nil ->
+        each_name(String.split(given, ","), 5432, [])
+
+      true ->
+        with {:ok, number} <- port_of(port) do
+          each_name(String.split(given, ","), number, [])
+        end
+    end
+  end
+
+  fn each_name(names: [String], port: Int, sink done: [Zypg.Host]) :: Result([Zypg.Host], Zypg.Failure) do
+    case names do
+      [] ->
+        {:ok, List.reverse(done)}
+
+      [name | rest] ->
+        with {:ok, good} <- host_name(name) do
+          each_name(rest, port, [%Zypg.Host{name: good, port: port} | done])
+        end
+    end
+  end
+
+  fn each_host(hosts: [String], sink done: [Zypg.Host]) :: Result([Zypg.Host], Zypg.Failure) do
+    case hosts do
+      [] ->
+        {:ok, List.reverse(done)}
+
+      [first | rest] ->
+        let {name, port} = split_port(first)
+
+        with {:ok, number} <- port_of(port), {:ok, decoded} <- plain(name), {:ok, good} <- host_name(decoded) do
+          each_host(rest, [%Zypg.Host{name: good, port: number} | done])
+        end
+    end
+  end
+
+  fn split_port(host: String) :: {String, String} do
+    let close = String.index_of(host, "]")
+
+    if (String.starts_with?(host, "[") and close != nil) do
+      let left = String.slice(host, close + 1, String.byte_size(host) - close - 1)
+
+      {String.slice(host, 0, close + 1), if (left == ""), do: "5432", else: after_colon(left)}
+    else
+      let {name, port} = cut(host, ":")
+
+      {name, if (String.contains?(host, ":")), do: port, else: "5432"}
+    end
+  end
+
+  fn after_colon(text: String) :: String do
+    let port = String.strip_prefix(text, ":")
+
+    if (port == nil), do: "", else: port
+  end
+
+  fn port_of(text: String) :: Result(Int, Zypg.Failure) do
+    let number = if (String.byte_size(text) > 5), do: nil, else: String.to_int(text)
+
+    if (number == nil or number < 1 or number > 65535) do
+      wrong("a port goes from 1 to 65535, and an IPv6 address is written between [ and ]")
+    else
+      {:ok, number}
+    end
+  end
+
+  fn host_name(name: String) :: Text do
+    let inside = if (String.starts_with?(name, "[") and String.ends_with?(name, "]")) do
+      String.slice(name, 1, String.byte_size(name) - 2)
+    else
+      ""
+    end
+
+    cond do
+      String.starts_with?(name, "/") -> {:ok, name}
+      inside != "" and Ip.parse(inside) != nil -> {:ok, inside}
+      name != "" and lettered?(name, 0) -> {:ok, name}
+      true -> wrong("a host is not a name, an address or a folder")
+    end
+  end
+
+  fn lettered?(name: String, at: Int) :: Bool do
+    if (at == String.byte_size(name)) do
+      true
+    else
+      let byte = String.byte_at(name, at)
+      let letter = Int.between?(byte, 97, 122) or Int.between?(byte, 65, 90) or byte > 127
+      let other = Int.between?(byte, 48, 57) or byte == 45 or byte == 46 or byte == 95
+
+      (letter or other) and lettered?(name, at + 1)
+    end
+  end
+
+  fn set(settings: Zypg.Settings, pairs: [{String, String}]) :: Settings do
+    case pairs do
+      [] ->
+        {:ok, settings}
+
+      [{name, value} | rest] ->
+        with {:ok, next} <- one_set(settings, name, value) do
+          set(next, rest)
+        end
+    end
+  end
+
+  fn one_set(settings: Zypg.Settings, name: String, value: String) :: Settings do
+    case name do
+      "host" -> {:ok, settings}
+      "port" -> {:ok, settings}
+      "sslmode" -> secured(settings, value)
+      "sslrootcert" -> trusting(settings, value)
+      "connect_timeout" -> timed(settings, value)
+      "target_session_attrs" -> needed(settings, value)
+      other -> wrong("the setting #{shown(other)} is not known here; Zypg.Settings has the ones that there are")
+    end
+  end
+
+  fn trusted_twice() :: Settings, do: wrong("sslrootcert says who is trusted, and sslmode=disable that nobody is asked")
+
+  # Modes of libpq that are weaker than they look are refused, and not silently made stronger.
+  fn secured(settings: Zypg.Settings, mode: String) :: Settings do
+    let instead = "; write sslmode=verify-full, and sslrootcert=FILE for an authority of your own"
+
+    case mode do
+      "verify-full" -> {:ok, settings}
+
+      "disable" ->
+        if (settings.tls == :verified), do: {:ok, %Zypg.Settings{settings | tls: :off}}, else: trusted_twice()
+
+      "require" -> wrong("sslmode=require takes the certificate of anyone, also of who stands in the middle" <> instead)
+
+      "verify-ca" -> wrong("sslmode=verify-ca takes a certificate that is of another host" <> instead)
+
+      "prefer" -> wrong("sslmode=prefer goes without TLS when somebody says that there is none" <> instead)
+
+      "allow" -> wrong("sslmode=allow goes without TLS first" <> instead)
+
+      _ -> wrong("sslmode is verify-full or disable")
+    end
+  end
+
+  fn trusting(settings: Zypg.Settings, path: String) :: Settings do
+    cond do
+      path == "system" ->
+        {:ok, settings}
+
+      settings.tls == :off ->
+        trusted_twice()
+
+      true ->
+        case File.read(path) do
+          {:ok, pem} -> {:ok, %Zypg.Settings{settings | tls: {:authority, pem}}}
+          {:error, _} -> wrong("the file of sslrootcert cannot be read")
+        end
+    end
+  end
+
+  fn timed(settings: Zypg.Settings, seconds: String) :: Settings do
+    let number = if (String.byte_size(seconds) > 5), do: nil, else: String.to_int(seconds)
+
+    if (number == nil or number < 1) do
+      wrong("connect_timeout is a number of seconds, from one on")
+    else
+      {:ok, %Zypg.Settings{settings | connect_ms: number * 1000}}
+    end
+  end
+
+  fn needed(settings: Zypg.Settings, which: String) :: Settings do
+    case which do
+      "any" -> {:ok, settings}
+      "read-write" -> {:ok, %Zypg.Settings{settings | needs: :writes}}
+      _ -> wrong("target_session_attrs is any or read-write")
+    end
+  end
+end

@@ -1,0 +1,195 @@
+from zypg import { Zypg }
+from std.codec import { Decode, Encode }
+from zypg.rows import { Answer, Column, Fields }
+from zypg.queries import { Parameter, Statement, Wants }
+from std.compile.annotations import { TypeName, TypeShape }
+from std.compile.annotations.TypeShape import { FieldShape }
+
+# Checks the declared questions against the database, when a program starts. The server describes them and runs none.
+mod Declared do
+  pub struct Value do
+    name: String
+    wants: Wants
+  end
+
+  pub struct Field do
+    column: String
+    written: String
+    wants: Wants
+    needed: Bool
+  end
+
+  pub type Row = :nothing | {:alone, String, Wants} | {:fields, [Field]} | :unknown
+
+  pub struct
+    name: String,
+    sql: String?,
+    values: [Value],
+    row: Row
+
+  pub struct Wrong do
+    question: String
+    why: [String]
+  end
+
+  # A question for `Zypg.query` and the like: Declared.query(User, Adults).
+  pub fn query(type t, type q) :: Declared when t: Decode, q: Encode do
+    let all: {TypeName, [Wants.Shape]} = TypeShape.all(t)
+    let {name, shapes} = all
+
+    %Declared{asked(q) | row: row_of(name, shapes)}
+  end
+
+  pub fn execute(type q) :: Declared when q: Encode, do: asked(q)
+
+  fn asked(type q) :: Declared when q: Encode do
+    let all: {TypeName, [Wants.Shape]} = TypeShape.all(q)
+    let {name, shapes} = all
+
+    case shapes do
+      [{:struct, info, _, note, fields} | _] when name == {:named, info.full} ->
+        %Declared{
+          name: info.full,
+          sql: note.sql,
+          values: List.map(fields, fn one -> value_of(one, shapes) end),
+          row: :nothing
+        }
+
+      _ ->
+        %Declared{name: "a question that is not a record", sql: nil, values: [], row: :nothing}
+    end
+  end
+
+  fn value_of(field: FieldShape(Zypg.Column), shapes: [Wants.Shape]) :: Value do
+    case field do
+      {:field, info, _} -> %Value{name: info.name, wants: Wants.of(info.holds, shapes)}
+    end
+  end
+
+  fn row_of(name: TypeName, shapes: [Wants.Shape]) :: Row do
+    case shapes do
+      [{:struct, info, _, _, fields} | _] when name == {:named, info.full} and List.member?(info.derives, "Decode") ->
+        {:fields, List.map(fields, fn one -> field_of(one, shapes) end)}
+
+      _ ->
+        let wants = Wants.of(name, shapes)
+
+        if (wants == :unknown), do: :unknown, else: {:alone, title(name), wants}
+    end
+  end
+
+  fn field_of(field: FieldShape(Zypg.Column), shapes: [Wants.Shape]) :: Field do
+    case field do
+      {:field, info, note} ->
+        %Field{
+          column: Fields.named(info, note),
+          written: info.type_text,
+          wants: Wants.of(info.holds, shapes),
+          needed: not info.has_default
+        }
+    end
+  end
+
+  fn title(name: TypeName) :: String do
+    case name do
+      {:simple, word} -> word
+      {:named, full} -> full
+      {:optional, inner} -> title(inner) <> "?"
+      {:list, item} -> "[#{title(item)}]"
+      _ -> "this type"
+    end
+  end
+
+  # {:error, why} is the trip itself. Not for a transaction: the first wrong question would break it.
+  pub fn check(
+    db: Zypg,
+    questions: [Declared],
+    within_ms: Int? = nil
+  ) :: :ok | {:wrong, [Wrong]} | {:error, Zypg.Failure} do
+    let statements = List.map(questions, fn one -> statement(one) end)
+    let limit = if (within_ms == nil), do: db.answer_ms, else: within_ms
+
+    cond do
+      questions == [] ->
+        :ok
+
+      db.ticket != 0 ->
+        {:error, {:parameter, "the declared questions are checked outside of a transaction"}}
+
+      true ->
+        with {:ok, answer} <- Zypg.reached(db, :question, %Statement{}, limit, part: {:many, statements, :described}) do
+          told(List.flat_map(List.zip(questions, answer.all), fn pair -> compared(pair) end))
+        end
+    end
+  end
+
+  fn statement(one: Declared) :: Statement do
+    %Statement{sql: one.sql, names: List.reverse(List.map(one.values, fn value -> value.name end))}
+  end
+
+  fn told(wrong: [Wrong]) :: :ok | {:wrong, [Wrong]}, do: if (wrong == []), do: :ok, else: {:wrong, wrong}
+
+  fn compared(pair: {Declared, Answer.Placed}) :: [Wrong] do
+    let {question, {_, reached}} = pair
+    let why = case reached do
+      _ when question.sql == nil -> ["it has no @Zypg.query"]
+      {:error, failure} -> [Zypg.show(failure)]
+      {:ok, answer} -> values_wrong(question.values, value_kinds(answer)) ++ row_wrong(question.row, answer.columns)
+    end
+
+    if (why == []), do: [], else: [%Wrong{question: question.name, why: why}]
+  end
+
+  fn value_kinds(answer: Answer) :: [Int] do
+    case answer.all do
+      [{_, {:ok, values}} | _] -> List.map(Array.to_list(values.columns), fn one -> one.kind end)
+      _ -> []
+    end
+  end
+
+  fn values_wrong(values: [Value], kinds: [Int]) :: [String] do
+    List.flat_map(List.zip(values, kinds), fn pair ->
+      let {value, kind} = pair
+      let sample = Wants.sample(value.wants)
+      let why = if (sample == nil), do: nil, else: Parameter.wrong(sample, kind, ":" <> value.name)
+
+      if (why == nil), do: [], else: [why]
+    end)
+  end
+
+  fn row_wrong(row: Row, columns: Array(Column)) :: [String] do
+    let count = Array.length(columns)
+
+    case row do
+      :nothing -> []
+      :unknown -> []
+      _ when count == 0 -> ["it gives no rows, and is read as some"]
+      {:alone, name, _} when count != 1 -> ["#{name} is read of one column, and the row has #{count}"]
+      {:alone, name, wants} -> unread(wants, name, Array.at(columns, 0))
+      {:fields, fields} -> List.flat_map(fields, fn field -> field_wrong(field, Array.to_list(columns)) end)
+    end
+  end
+
+  fn unread(wants: Wants, name: String, column: Column) :: [String] do
+    if (Wants.reads?(wants, column.kind)) do
+      []
+    else
+      ["the column #{column.name} is #{Column.title(column.kind)}, and it is read as #{name}"]
+    end
+  end
+
+  fn field_wrong(field: Field, columns: [Column]) :: [String] do
+    case List.filter(columns, fn one -> one.name == field.column end) do
+      [] -> if (field.needed), do: ["no column has the name #{field.column}"], else: []
+      found -> List.flat_map(found, fn one -> unread(field.wants, field.written, one) end)
+    end
+  end
+
+  pub fn show(wrong: [Wrong]) :: String do
+    let all = List.map(wrong, fn one ->
+      one.question <> "\n" <> String.join(List.map(one.why, fn why -> "  " <> why end), "\n")
+    end)
+
+    String.join(all, "\n")
+  end
+end

@@ -1,0 +1,62 @@
+from std.net import { TcpSocket }
+
+# Reads everything, or one part for each :go, so that a server is not faster than its reader.
+mod Reader do
+  # :step begins to read part by part, and :free ends that.
+  pub type Message = :step | :go | :free | :stop
+
+  type Passed = :much | :little | :lost
+
+  pub fn run(socket: TcpSocket, to: Pid(Connection.Message)) :: :ok receives Message, do: reading(socket, to, false)
+
+  fn reading(socket: TcpSocket, to: Pid(Connection.Message), much: Bool) :: :ok receives Message do
+    case passed(socket, to, much) do
+      :lost ->
+        :ok
+
+      got ->
+        receive do
+          :step -> stepping(socket, to, got == :much)
+          :stop -> :ok
+          _ -> reading(socket, to, got == :much)
+        after
+          0 -> reading(socket, to, got == :much)
+        end
+    end
+  end
+
+  fn stepping(socket: TcpSocket, to: Pid(Connection.Message), much: Bool) :: :ok receives Message do
+    receive do
+      :go ->
+        case passed(socket, to, much) do
+          :lost -> :ok
+          got -> stepping(socket, to, got == :much)
+        end
+
+      :free ->
+        reading(socket, to, false)
+
+      :step ->
+        stepping(socket, to, much)
+
+      :stop ->
+        :ok
+    end
+  end
+
+  fn passed(socket: TcpSocket, to: Pid(Connection.Message), much: Bool) :: Passed do
+    let room = Line.room(much)
+
+    case Line.received_within(socket, room, -1) do
+      {:error, why} ->
+        send to, {:lost, why}
+        :lost
+
+      {:ok, bytes} ->
+        let full = Binary.size(bytes) == room
+
+        send to, {:bytes, bytes}
+        if (full), do: :much, else: :little
+    end
+  end
+end

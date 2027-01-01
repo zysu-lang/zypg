@@ -1,0 +1,6 @@
+[project]
+name = "adults"
+entry = "src/main.sz:Main.main"
+
+[dependencies.zypg]
+path = "../.."

@@ -1,0 +1,10 @@
+from std.codec import { Decode }
+
+mod User do
+  pub struct
+    id: Int,
+    name: String,
+    age: Int?,
+    mood: :happy | :sad
+  derive Decode
+end

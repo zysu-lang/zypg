@@ -1,0 +1,201 @@
+from otel import { Span }
+from zypg import { Zypg }
+from zypg.rows import { Answer }
+from zypg.queries import { Request, Statement }
+
+# The only module that knows the library otel. The names follow the semantic conventions for PostgreSQL, version 1.46.
+mod Traced do
+  pub type Open = Span
+
+  pub struct
+    address: String,
+    # 0 for 5432, and when `address` has the ports.
+    port: Int = 0,
+    database: String,
+    span: [Open] = []
+
+  # In a list, so that a copy of a Zypg is only one pointer more.
+  pub fn of(settings: Zypg.Settings) :: [Traced] do
+    let servers = [%Zypg.Host{name: settings.host, port: settings.port} | settings.others]
+
+    case servers do
+      [one] ->
+        let port = if (one.port == 5432), do: 0, else: one.port
+
+        [%Traced{address: one.name, port: port, database: settings.database}]
+
+      _ -> [%Traced{address: String.join(names(servers), ","), database: settings.database}]
+    end
+  end
+
+  fn names(servers: [Zypg.Host]) :: [String] do
+    let usual = List.all?(servers, fn one -> one.port == 5432 end)
+
+    List.map(List.take(servers, 5), fn one ->
+      let name = if (String.contains?(one.name, ":")), do: "[#{one.name}]", else: copy one.name
+
+      if (usual), do: name, else: "#{name}:#{one.port}"
+    end)
+  end
+
+  pub fn under(traced: [Traced], span: Open) :: [Traced] do
+    List.map(traced, fn one -> %Traced{one | span: if (Span.recorded?(span)), do: [span], else: []} end)
+  end
+
+  pub fn open?(traced: [Traced]) :: Bool do
+    case traced do
+      [%Traced{span: [_ | _]} | _] -> true
+      _ -> false
+    end
+  end
+
+  # The values and the message of an error are left out, because they may hold personal data. `inside` finds a
+  # failure in an answer that came.
+  pub fn around(
+    traced: [Traced],
+    kind: Request.Kind,
+    statement: Statement,
+    part: Request.Part,
+    work: () -> Result(t, Zypg.Failure),
+    inside: ((t) -> Zypg.Failure?)? = nil
+  ) :: Result(t, Zypg.Failure) do
+    case traced do
+      [one | _] ->
+        case one.span do
+          [span | _] ->
+            let mine = asked(placed(Span.child(span, one.database, kind: :client), one), kind, statement, part)
+            let done = work()
+
+            finished(mine, failure(done, inside))
+            done
+
+          [] ->
+            work()
+        end
+
+      [] ->
+        work()
+    end
+  end
+
+  fn placed(sink span: Open, traced: Traced) :: Open do
+    let named = Span.set(Span.set(span, "db.system.name", "postgresql"), "db.namespace", traced.database)
+    let whole = Span.set(named, "server.address", traced.address)
+
+    if (traced.port == 0), do: whole, else: Span.set(whole, "server.port", traced.port)
+  end
+
+  fn asked(sink span: Open, kind: Request.Kind, statement: Statement, part: Request.Part) :: Open do
+    case {kind, part} do
+      {:begin, _} -> operation(span, "BEGIN")
+      {:commit, _} -> operation(span, "COMMIT")
+      {:rollback, _} -> operation(span, "ROLLBACK")
+      {:question, {:many, [first, second | rest], _}} -> batch(span, first, [second | rest])
+      {:question, {:many, [only], _}} -> question(span, only, "")
+      {:question, _} -> question(span, statement, "")
+    end
+  end
+
+  fn operation(sink span: Open, name: String) :: Open do
+    Span.set(Span.named(span, name), "db.operation.name", name)
+  end
+
+  # The text only goes when it is the same for all.
+  fn batch(sink span: Open, first: Statement, others: [Statement]) :: Open do
+    let sized = Span.set(span, "db.operation.batch.size", 1 + List.length(others))
+
+    if (List.all?(others, fn one -> one.sql == first.sql end)) do
+      question(sized, first, "BATCH ")
+    else
+      Span.set(Span.named(sized, "BATCH"), "db.query.summary", "BATCH")
+    end
+  end
+
+  # SQL built at run time may have a value in it, so it is left out.
+  fn question(sink span: Open, statement: Statement, before: String) :: Open do
+    let sql = statement.sql
+
+    if (sql == nil or statement.unchecked) do
+      span
+    else
+      let told = Span.set(span, "db.query.text", sql)
+
+      case Summary.of(sql) do
+        "" -> told
+        summary -> Span.set(Span.named(told, before <> summary), "db.query.summary", before <> summary)
+      end
+    end
+  end
+
+  fn failure(done: Result(t, Zypg.Failure), inside: ((t) -> Zypg.Failure?)?) :: Zypg.Failure? do
+    case done do
+      {:error, why} -> why
+      {:ok, value} -> if (inside == nil), do: nil, else: inside(value)
+    end
+  end
+
+  # The trip went well, but one of its questions may have failed.
+  pub fn refused(answer: Answer) :: Zypg.Failure? do
+    List.reduce(answer.all, nil_failure(), fn one, found ->
+      case one do
+        {_, {:error, why}} when found == nil -> why
+        _ -> found
+      end
+    end)
+  end
+
+  fn nil_failure() :: Zypg.Failure?, do: nil
+
+  fn finished(sink span: Open, failure: Zypg.Failure?) :: :ok do
+    case failure do
+      nil ->
+        Span.finish(span)
+
+      why ->
+        case code(why) do
+          "" -> Span.finish(Span.set(span, "error.type", reason(why)), outcome: {:failed, ""})
+
+          code ->
+            let coded = Span.set(Span.set(span, "db.response.status_code", code), "error.type", code)
+
+            Span.finish(coded, outcome: {:failed, ""})
+        end
+    end
+  end
+
+  fn code(why: Zypg.Failure) :: String do
+    case why do
+      {:unique_violation, _} -> "23505"
+      {:foreign_key_violation, _} -> "23503"
+      {:check_violation, _} -> "23514"
+      {:exclusion_violation, _} -> "23P01"
+      {:not_null_violation, _} -> "23502"
+      :serialization_failure -> "40001"
+      :deadlock_detected -> "40P01"
+      {:server, error} -> copy error.code
+      _ -> ""
+    end
+  end
+
+  # Only the name: the rest may hold personal data.
+  fn reason(why: Zypg.Failure) :: String do
+    case why do
+      :timeout -> "timeout"
+      :pool_full -> "pool_full"
+      :answer_too_large -> "answer_too_large"
+      :gone -> "gone"
+      :maybe_done -> "maybe_done"
+      :transaction_ended -> "transaction_ended"
+      :only_reads -> "only_reads"
+      {:parameter, _} -> "parameter"
+      {:row, _} -> "row"
+      {:host, _} -> "host"
+      {:hosts, _} -> "hosts"
+      {:network, _} -> "network"
+      {:tls, _} -> "tls"
+      {:sign_in, _} -> "sign_in"
+      {:protocol, _} -> "protocol"
+      _ -> "_OTHER"
+    end
+  end
+end

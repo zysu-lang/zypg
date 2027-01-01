@@ -1,0 +1,54 @@
+from zypg import { Zypg }
+from std.codec import { Codec }
+from std.compile.annotations.TypeShape import { FieldShape }
+from std.compile.annotations import { FieldInfo, TypeName, TypeShape }
+
+# Finds fields without a column. The decoder would only give nil for a `T?`, as if the server had said NULL.
+mod Fields do
+  type Shape = TypeShape(Codec.NoNote, Codec.NoNote, Codec.NoNote, Zypg.Column, Codec.NoNote)
+
+  pub fn missing(type t, columns: Array(Column)) :: String? do
+    let all: {TypeName, [Shape]} = TypeShape.all(t)
+    let {name, shapes} = all
+
+    case name do
+      {:named, full} -> of(shapes, full, columns)
+      _ -> nil
+    end
+  end
+
+  # Only for a derived Decode: a custom one may read a single value.
+  fn of(shapes: [Shape], full: String, columns: Array(Column)) :: String? do
+    case shapes do
+      [] -> nil
+      [{:struct, info, _, _, fields} | _] when info.full == full -> derived(info.derives, fields, columns)
+      [_ | rest] -> of(rest, full, columns)
+    end
+  end
+
+  fn derived(derives: [String], fields: [FieldShape(Zypg.Column)], columns: Array(Column)) :: String? do
+    if (List.member?(derives, "Decode")), do: absent(fields, columns), else: nil
+  end
+
+  fn absent(fields: [FieldShape(Zypg.Column)], columns: Array(Column)) :: String? do
+    case fields do
+      [] ->
+        nil
+
+      [{:field, info, note} | rest] ->
+        if (info.has_default or there?(columns, named(info, note), 0)) do
+          absent(rest, columns)
+        else
+          named(info, note)
+        end
+    end
+  end
+
+  fn there?(columns: Array(Column), name: String, at: Int) :: Bool do
+    at < Array.length(columns) and (Array.at(columns, at).name == name or there?(columns, name, at + 1))
+  end
+
+  pub compile fn named(info: FieldInfo, note: Zypg.Column) :: String do
+    if (note.name == nil), do: info.name, else: note.name
+  end
+end

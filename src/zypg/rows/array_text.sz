@@ -1,0 +1,100 @@
+# The text form of an array: {1,2,NULL} and {"a b","c\"d"}. A nested array is an item that starts with a brace.
+mod ArrayText do
+  pub type Items = [String?]
+
+  pub fn read(text: String) :: Result(Items, String) do
+    let start = first_brace(text)
+    let size = String.byte_size(text)
+
+    cond do
+      byte(text, start) != 123 or size < start + 2 or byte(text, size - 1) != 125 -> {:error, "it is not an array"}
+      byte(text, start + 1) == 125 and size == start + 2 -> {:ok, []}
+      true -> items(text, start + 1, [])
+    end
+  end
+
+  # An array with other lower bounds starts as [0:2]={...}.
+  fn first_brace(text: String) :: Int do
+    if (byte(text, 0) == 91), do: marked(String.index_of(text, "=")), else: 0
+  end
+
+  fn marked(place: Int?) :: Int, do: if (place == nil), do: 0, else: place + 1
+
+  fn byte(text: String, at: Int) :: Int do
+    if (at < 0 or at >= String.byte_size(text)), do: 0, else: String.byte_at(text, at)
+  end
+
+  fn items(text: String, at: Int, sink found: Items) :: Result(Items, String) do
+    let first = byte(text, at)
+    let {item, stop} = cond do
+      first == 34 -> quoted(text, at + 1, "")
+      first == 123 -> inside(text, at)
+      true -> plain(text, at)
+    end
+    let next = byte(text, stop)
+    let all = [item | found]
+
+    cond do
+      next == 44 -> items(text, stop + 1, all)
+      next == 125 and stop + 1 == String.byte_size(text) -> {:ok, List.reverse(all)}
+      true -> {:error, "an array that is cut"}
+    end
+  end
+
+  fn quoted(text: String, at: Int, sink made: String) :: {String?, Int} do
+    let found = byte(text, at)
+
+    cond do
+      at >= String.byte_size(text) -> {made, at}
+      found == 34 -> {made, at + 1}
+      found == 92 -> quoted(text, at + 2, String.byte_appended(made, byte(text, at + 1)))
+      true -> quoted(text, at + 1, String.byte_appended(made, found))
+    end
+  end
+
+  fn plain(text: String, at: Int) :: {String?, Int} do
+    let stop = plain_end(text, at)
+    let word = String.slice(text, at, stop - at)
+
+    {if (word == "NULL"), do: nil, else: word, stop}
+  end
+
+  fn plain_end(text: String, at: Int) :: Int do
+    let found = byte(text, at)
+
+    if (at >= String.byte_size(text) or found == 44 or found == 125), do: at, else: plain_end(text, at + 1)
+  end
+
+  fn inside(text: String, at: Int) :: {String?, Int} do
+    let stop = inside_end(text, at, 0, false)
+
+    {String.slice(text, at, stop - at), stop}
+  end
+
+  fn inside_end(text: String, at: Int, depth: Int, quote: Bool) :: Int do
+    let found = byte(text, at)
+
+    cond do
+      at >= String.byte_size(text) -> at
+      found == 92 -> inside_end(text, at + 2, depth, quote)
+      found == 34 -> inside_end(text, at + 1, depth, not quote)
+      quote -> inside_end(text, at + 1, depth, quote)
+      found == 123 -> inside_end(text, at + 1, depth + 1, quote)
+      found == 125 -> if (depth == 1), do: at + 1, else: inside_end(text, at + 1, depth - 1, quote)
+      true -> inside_end(text, at + 1, depth, quote)
+    end
+  end
+
+  # Every item except NULL is quoted, so nothing in it can be misread. Nested arrays are already written.
+  pub fn written(items: [{:item, String} | {:array, String} | :null]) :: String do
+    "{" <> String.join(List.map(items, fn item -> one(item) end), ",") <> "}"
+  end
+
+  fn one(item: {:item, String} | {:array, String} | :null) :: String do
+    case item do
+      :null -> "NULL"
+      {:array, text} -> text
+      {:item, text} -> "\"" <> String.replace(String.replace(text, "\\", "\\\\"), "\"", "\\\"") <> "\""
+    end
+  end
+end

@@ -1,0 +1,524 @@
+from zypg.copy import { Copy }
+from std.net.tls import { Tls }
+from std.net import { NetError }
+from zypg.messages import { Fault }
+from zypg.tracing import { Traced }
+from zypg.pool import { Pool, Transaction }
+from zypg.connection import { Address, Connection, Ear }
+from zypg.queries import { Question, Request, Statement }
+from std.codec import { Codec, Decode, DecodeError, Encode }
+from std.compile.annotations.TypeShape import { FieldShape }
+from zypg.rows import { Answer, Column, Fields, Fold, Rows }
+from std.compile.annotations import { CompileError, FieldInfo, ShapeInfo, TypeShape }
+
+mod Zypg do
+  # The names are the ones of the constraint or the column, as the server gives them.
+  pub type Failure =
+    | {:unique_violation, String}
+    | {:foreign_key_violation, String}
+    | {:check_violation, String}
+    | {:exclusion_violation, String}
+    | {:not_null_violation, String}
+    | :serialization_failure
+    | :deadlock_detected
+    | {:server, ServerError}
+    | {:parameter, String}
+    | {:row, DecodeError}
+    | :no_row
+    | :many_rows
+    | :transaction_ended
+    | :pool_full
+    | :timeout
+    | :answer_too_large
+    | :gone
+    # Only at the end of a transaction: the commit was sent, and nobody knows whether the server kept it.
+    | :maybe_done
+    | {:host, String}
+    | {:hosts, [String]}
+    | :only_reads
+    | {:network, NetError}
+    | {:tls, Tls.Error}
+    | {:sign_in, String}
+    | {:protocol, String}
+
+  # @Zypg.query("select ... where age >= :age"). The text is a constant, so no value can be inside it.
+  pub annotation Query, key: :query, on: :struct, first: sql do
+    sql: String? = nil
+  end
+
+  # The column of a field, when its name is another one: @Zypg.column("e_mail").
+  pub annotation Column, key: :column, on: :field, first: name do
+    name: String? = nil
+  end
+
+  # In a row, a json or jsonb column read as a `t`.
+  pub struct Json(t) do
+    value: t
+  end
+
+  # SQL that was not written whole in the program.
+  pub struct Unchecked do
+    sql: String
+  end
+
+  # `:held` is the cell where a transaction of a pool rests between questions.
+  pub type Place = {:connection, Pid(Connection.Message)} | {:pool, Pool.Door} | {:held, Pid(Pool.Resting)}
+
+  # A connection, a pool, or the transaction `ticket`. `level` counts nested transactions.
+  pub struct
+    place: Place,
+    answer_ms: Int,
+    wait_ms: Int = 0,
+    ticket: Int = 0,
+    level: Int = 0,
+    trace: [Traced] = []
+
+  # {:notification, channel, text}. After :lost nothing more is heard.
+  pub type Heard = {:notification, String, String} | :lost
+
+  # nil leaves it to the server, which uses :read_committed.
+  pub type Isolation = :read_committed | :repeatable_read | :serializable
+
+  # The transaction was kept, undone by the function, or could not be started or kept.
+  pub type Outcome(t, e) = {:ok, t} | {:rollback, e} | {:error, Failure}
+
+  # :verified trusts the authorities of the system, and {:authority, pem} only that one. Both check `host`. :off is
+  # for a server on the same machine.
+  pub type Security = :verified | {:authority, String} | :off
+
+  pub struct Host do
+    name: String
+    port: Int = 5432
+  end
+
+  pub type Needs = :anything | :writes
+
+  # `host` is a name, an address, or the folder of a Unix socket, as /var/run/postgresql. A socket has no TLS, and with
+  # an empty `password` the server may use peer authentication. `others` are tried in order when `host` fails.
+  #
+  # `connect_ms` is for a connection ready to use, `answer_ms` for each question (0 is no limit), and `answer_bytes` for
+  # the rows of one answer. `statements` is how many the server keeps prepared: use 0 for a PgBouncer that cannot follow
+  # them. `listen_ms` is how often an idle listener checks the server (0 is never).
+  pub struct Settings do
+    host: String
+    port: Int = 5432
+    others: [Host] = []
+    needs: Needs = :anything
+    user: String
+    hidden password: String
+    database: String
+    tls: Security = :verified
+    connect_ms: Int = 5000
+    answer_ms: Int = 15000
+    answer_bytes: Int = 268435456
+    statements: Int = 100
+    listen_ms: Int = 30000
+  end
+
+  # `code` is the SQLSTATE: "42" begins the errors of SQL. `detail` may hold the data of a row.
+  pub struct ServerError do
+    code: String
+    message: String
+    detail: String? = nil
+    hint: String? = nil
+    position: Int? = nil
+  end
+
+  pub compile fn check(shape: TypeShape(Codec.NoNote, Query, Codec.NoNote, Column, Codec.NoNote)) :: [CompileError] do
+    case shape do
+      {:struct, info, _, note, fields} -> twice(fields) ++ asked_for(info, note, infos(fields))
+      {:union, _, _, _, _} -> []
+    end
+  end
+
+  compile fn infos(fields: [FieldShape(Column)]) :: [FieldInfo], do: List.map(fields, fn field -> info_of(field) end)
+
+  compile fn info_of(field: FieldShape(Column)) :: FieldInfo do
+    case field do
+      {:field, info, _} -> info
+    end
+  end
+
+  compile fn asked_for(record: ShapeInfo, note: Query, fields: [FieldInfo]) :: [CompileError] do
+    if (note.sql == nil), do: [], else: compared(record, Question.names(note.sql), fields)
+  end
+
+  compile fn compared(record: ShapeInfo, asked: [String], fields: [FieldInfo]) :: [CompileError] do
+    let given = List.map(fields, fn field -> field.name end)
+    let missing = List.filter(List.uniq(asked), fn name -> not List.member?(given, name) end)
+    let idle = List.filter(fields, fn field -> not List.member?(asked, field.name) end)
+
+    List.map(missing, fn name ->
+      CompileError.at(record.at, "it asks for :#{name}, and #{record.name} has no such field")
+    end) ++ List.map(idle, fn field -> CompileError.at(field.at, "it never uses :#{field.name}") end)
+  end
+
+  compile fn twice(fields: [FieldShape(Column)]) :: [CompileError] do
+    let names = List.map(fields, fn field -> column_of(field) end)
+
+    List.flat_map(List.with_index(fields), fn one -> repeated(one, names) end)
+  end
+
+  compile fn repeated(one: {FieldShape(Column), Int}, names: [String]) :: [CompileError] do
+    let {field, place} = one
+    let name = column_of(field)
+
+    if (List.index_of(names, name) == place) do
+      []
+    else
+      [CompileError.at(info_of(field).at, "another field already reads the column #{name}")]
+    end
+  end
+
+  compile fn column_of(field: FieldShape(Column)) :: String do
+    case field do
+      {:field, info, note} -> Fields.named(info, note)
+    end
+  end
+
+  # Reads postgres://user:password@host:port/database?sslmode=verify-full. The error never shows
+  # the address, with its password.
+  pub fn settings(address: String) :: Result(Settings, Failure), do: Address.read(address)
+
+  # The connection ends with `close`, or when the process that opened it fails.
+  pub fn connect(settings: Settings) :: Result(Zypg, Failure) do
+    with {:ok, process} <- Connection.open(settings, self()) do
+      {:ok, %Zypg{place: {:connection, process}, answer_ms: settings.answer_ms, trace: Traced.of(settings)}}
+    end
+  end
+
+  # A question takes a free connection, and a transaction keeps one until it ends. When all are busy the caller waits up
+  # to `wait_ms`, and then gets :pool_full. The first connection opens here, and the others on demand.
+  pub fn pool(settings: Settings, connections: Int = 10, wait_ms: Int = 5000) :: Result(Zypg, Failure) do
+    with {:ok, door} <- Pool.open(settings, connections, self()) do
+      {:ok, %Zypg{place: {:pool, door}, answer_ms: settings.answer_ms, wait_ms: wait_ms, trace: Traced.of(settings)}}
+    end
+  end
+
+  pub fn close(db: Zypg) :: :ok do
+    case db.place do
+      {:connection, process} -> Connection.close(process)
+      {:pool, door} -> Pool.close(door)
+      {:held, cell} -> Pool.dropped(cell)
+    end
+  end
+
+  # Adds a child of `span` for each question, with the SQL and the error code, and never the values.
+  pub fn traced(db: Zypg, span: Traced.Open) :: Zypg, do: %Zypg{db | trace: Traced.under(db.trace, span)}
+
+  # `work` says how the transaction ends. {:commit, value} gives {:ok, value} only after the server kept
+  # it. If a question broke the transaction, it gives {:error, why} with that first error. Nested, it is a
+  # part that can be undone alone.
+  #
+  # With `tries` above 1, `work` runs again when another transaction made the server undo it. A nested one never does.
+  pub fn transaction(
+    db: Zypg,
+    work: (Zypg) -> {:commit, t} | {:rollback, e},
+    isolation: Isolation? = nil,
+    tries: Int = 1
+  ) :: Outcome(t, e) do
+    Transaction.run(db, work, isolation, tries)
+  end
+
+  # By hand: prefer `transaction`. It is undone when the process that began it ends.
+  pub fn begin(db: Zypg, isolation: Isolation? = nil) :: Result(Zypg, Failure), do: Transaction.begin(db, isolation)
+
+  # After {:error, why} nothing was kept, except with :maybe_done: then look for what it wrote before you do it again.
+  pub fn commit(tx: Zypg) :: :ok | {:error, Failure}, do: Transaction.commit(tx)
+
+  pub fn rollback(tx: Zypg) :: :ok | {:error, Failure} do
+    with {:ok, _} <- Transaction.rollback(tx) do
+      :ok
+    end
+  end
+
+  # Each row is read as a `t`: a record by column names, or the value of the only column. After `within_ms` the server
+  # is asked to stop, and at most 100 ms later comes its answer or :timeout: then a command may still have been done.
+  pub fn query(
+    db: Zypg,
+    type t,
+    question: q,
+    within_ms: Int? = nil
+  ) :: Result([t], Failure) when t: Decode, q: Encode do
+    with {:ok, statement} <- Statement.whole(question), {:ok, answer} <- asked(db, statement, within_ms) do
+      Rows.read(t, answer.columns, answer.rows)
+    end
+  end
+
+  # With $1, $2 in the text, and the values in a tuple, a list, or one alone. {} is none.
+  pub fn query(
+    db: Zypg,
+    type t,
+    const sql: String,
+    values: q,
+    within_ms: Int? = nil
+  ) :: Result([t], Failure) when t: Decode, q: Encode do
+    with {:ok, statement} <- Statement.with_values(sql, values), {:ok, answer} <- asked(db, statement, within_ms) do
+      Rows.read(t, answer.columns, answer.rows)
+    end
+  end
+
+  # :no_row when there is none, and :many_rows when there are more.
+  pub fn query_one(
+    db: Zypg,
+    type t,
+    question: q,
+    within_ms: Int? = nil
+  ) :: Result(t, Failure) when t: Decode, q: Encode do
+    Rows.one(query(db, t, question, within_ms: within_ms))
+  end
+
+  pub fn query_one(
+    db: Zypg,
+    type t,
+    const sql: String,
+    values: q,
+    within_ms: Int? = nil
+  ) :: Result(t, Failure) when t: Decode, q: Encode do
+    Rows.one(query(db, t, sql, values, within_ms: within_ms))
+  end
+
+  pub fn query_optional(
+    db: Zypg,
+    type t,
+    question: q,
+    within_ms: Int? = nil
+  ) :: Result(t?, Failure) when t: Decode, q: Encode do
+    Rows.optional(query(db, t, question, within_ms: within_ms))
+  end
+
+  pub fn query_optional(
+    db: Zypg,
+    type t,
+    const sql: String,
+    values: q,
+    within_ms: Int? = nil
+  ) :: Result(t?, Failure) when t: Decode, q: Encode do
+    Rows.optional(query(db, t, sql, values, within_ms: within_ms))
+  end
+
+  # For more rows than fit in memory: `work` gets one row at a time and its last result. `within_ms` is for each fetch
+  # of `rows`. Outside a transaction it uses one of its own.
+  pub fn query_fold(
+    db: Zypg,
+    type t,
+    question: q,
+    start: a,
+    work: (t, a) -> a,
+    rows: Int = 500,
+    within_ms: Int? = nil
+  ) :: Result(a, Failure) when t: Decode, q: Encode do
+    with {:ok, statement} <- Statement.whole(question) do
+      Fold.run(
+        db,
+        t,
+        %Fold.Plan{statement: statement, rows: Int.max(1, rows), within_ms: limit(db, within_ms)},
+        start,
+        work
+      )
+    end
+  end
+
+  pub fn query_fold(
+    db: Zypg,
+    type t,
+    const sql: String,
+    values: q,
+    start: a,
+    work: (t, a) -> a,
+    rows: Int = 500,
+    within_ms: Int? = nil
+  ) :: Result(a, Failure) when t: Decode, q: Encode do
+    with {:ok, statement} <- Statement.with_values(sql, values) do
+      Fold.run(
+        db,
+        t,
+        %Fold.Plan{statement: statement, rows: Int.max(1, rows), within_ms: limit(db, within_ms)},
+        start,
+        work
+      )
+    end
+  end
+
+  # Inserts all the records with COPY, or none. Fields are matched to columns by name.
+  # `table` is SQL: quote it if needed.
+  pub fn copy_rows(
+    db: Zypg,
+    const table: String,
+    rows: [t],
+    within_ms: Int? = nil
+  ) :: Result(Int, Failure) when t: Encode do
+    Copy.rows(db, table, rows, limit(db, within_ms))
+  end
+
+  # The output of "copy ... to stdout", in whole rows. The server waits while `work` runs. `within_ms` is for each part.
+  pub fn copy_fold(
+    db: Zypg,
+    const sql: String,
+    start: a,
+    work: (Binary, a) -> a,
+    within_ms: Int? = nil
+  ) :: Result(a, Failure) do
+    let limit = limit(db, within_ms)
+
+    Traced.around(db.trace, :question, %Statement{sql: sql}, :out, fn -> Copy.fold(db, sql, start, work, limit) end)
+  end
+
+  # `to` gets each notification, and :lost when the connection ends. It needs a connection of its own, from `connect`.
+  # To notify, ask "select pg_notify($1, $2)".
+  pub fn listen(db: Zypg, channel: String, to: Pid(m), message: (Heard) -> m) :: :ok | {:error, Failure} do
+    case db.place do
+      {:connection, process} when db.ticket == 0 ->
+        with {:ok, statement} <- Ear.listening(channel) do
+          listening(process, db, statement, Ear.of(channel, to, message))
+        end
+
+      _ -> {:error, {:parameter, "to listen takes a connection of its own, from Zypg.connect"}}
+    end
+  end
+
+  # The ear is added before LISTEN is sent, so nothing is missed in between.
+  fn listening(process: Pid(Connection.Message), db: Zypg, statement: Statement, ear: Ear) :: :ok | {:error, Failure} do
+    let id = ear.id
+
+    send process, {:hear, ear}
+    case asked(db, statement, nil) do
+      {:ok, _} ->
+        :ok
+
+      {:error, why} ->
+        send process, {:unhear, id}
+        {:error, why}
+    end
+  end
+
+  pub fn execute(db: Zypg, question: q, within_ms: Int? = nil) :: Result(Int, Failure) when q: Encode do
+    with {:ok, statement} <- Statement.whole(question), {:ok, answer} <- asked(db, statement, within_ms) do
+      {:ok, answer.count}
+    end
+  end
+
+  pub fn execute(
+    db: Zypg,
+    const sql: String,
+    values: q,
+    within_ms: Int? = nil
+  ) :: Result(Int, Failure) when q: Encode do
+    with {:ok, statement} <- Statement.with_values(sql, values), {:ok, answer} <- asked(db, statement, within_ms) do
+      {:ok, answer.count}
+    end
+  end
+
+  # For SQL built at run time. Nothing is checked: whoever writes a part of `sql` can do anything in the database.
+  pub fn unchecked_sql(sql: String) :: Unchecked, do: %Unchecked{sql: sql}
+
+  pub fn query(
+    db: Zypg,
+    type t,
+    sql: Unchecked,
+    values: q,
+    within_ms: Int? = nil
+  ) :: Result([t], Failure) when t: Decode, q: Encode do
+    with {:ok, statement} <- Statement.with_values(sql.sql, values, unchecked: true),
+         {:ok, answer} <- asked(db, statement, within_ms) do
+      Rows.read(t, answer.columns, answer.rows)
+    end
+  end
+
+  pub fn query_one(
+    db: Zypg,
+    type t,
+    sql: Unchecked,
+    values: q,
+    within_ms: Int? = nil
+  ) :: Result(t, Failure) when t: Decode, q: Encode do
+    Rows.one(query(db, t, sql, values, within_ms: within_ms))
+  end
+
+  pub fn query_optional(
+    db: Zypg,
+    type t,
+    sql: Unchecked,
+    values: q,
+    within_ms: Int? = nil
+  ) :: Result(t?, Failure) when t: Decode, q: Encode do
+    Rows.optional(query(db, t, sql, values, within_ms: within_ms))
+  end
+
+  pub fn query_fold(
+    db: Zypg,
+    type t,
+    sql: Unchecked,
+    values: q,
+    start: a,
+    work: (t, a) -> a,
+    rows: Int = 500,
+    within_ms: Int? = nil
+  ) :: Result(a, Failure) when t: Decode, q: Encode do
+    with {:ok, statement} <- Statement.with_values(sql.sql, values, unchecked: true) do
+      Fold.run(
+        db,
+        t,
+        %Fold.Plan{statement: statement, rows: Int.max(1, rows), within_ms: limit(db, within_ms)},
+        start,
+        work
+      )
+    end
+  end
+
+  pub fn execute(db: Zypg, sql: Unchecked, values: q, within_ms: Int? = nil) :: Result(Int, Failure) when q: Encode do
+    with {:ok, statement} <- Statement.with_values(sql.sql, values, unchecked: true),
+         {:ok, answer} <- asked(db, statement, within_ms) do
+      {:ok, answer.count}
+    end
+  end
+
+  # One sentence, without the detail of the server, which may hold the data of a row.
+  pub fn show(why: Failure) :: String, do: Fault.show(why)
+
+  fn asked(db: Zypg, statement: Statement, within_ms: Int?) :: Result(Answer, Failure) do
+    reached(db, :question, statement, limit(db, within_ms))
+  end
+
+  fn limit(db: Zypg, within_ms: Int?) :: Int, do: if (within_ms == nil), do: db.answer_ms, else: within_ms
+
+  pub fn reached(
+    db: Zypg,
+    kind: Request.Kind,
+    statement: Statement,
+    within_ms: Int,
+    part: Request.Part = :whole
+  ) :: Result(Answer, Failure) do
+    if (Traced.open?(db.trace)) do
+      Traced.around(
+        db.trace,
+        kind,
+        statement,
+        part,
+        fn -> placed(db, kind, statement, within_ms, part) end,
+        inside: &Traced.refused/1
+      )
+    else
+      placed(db, kind, statement, within_ms, part)
+    end
+  end
+
+  fn placed(
+    db: Zypg,
+    kind: Request.Kind,
+    statement: Statement,
+    within_ms: Int,
+    part: Request.Part
+  ) :: Result(Answer, Failure) do
+    case db.place do
+      {:connection, process} ->
+        Connection.ask(process, Request.made(kind, db.ticket, statement, self(), within_ms, part: part))
+
+      {:pool, door} ->
+        Pool.asked(door, db.wait_ms, statement, within_ms, part)
+
+      {:held, cell} ->
+        Pool.stepped(cell, Request.made(kind, db.ticket, statement, self(), within_ms, part: part))
+    end
+  end
+end

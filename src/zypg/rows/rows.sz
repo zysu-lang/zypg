@@ -1,0 +1,94 @@
+from zypg import { Zypg }
+from zypg.messages import { Frames, Octets }
+from std.codec import { Decode, DecodeError }
+
+# Runs in the process that asked, so a mistake in a type never touches the connection.
+mod Rows do
+  pub fn read(type t, columns: Array(Column), rows: [Answer.Part]) :: Result([t], Zypg.Failure) when t: Decode do
+    with {:ok, done} <- fold(t, columns, rows, [], fn value, done -> [value | done] end) do
+      {:ok, List.reverse(done)}
+    end
+  end
+
+  pub fn fold(
+    type t,
+    columns: Array(Column),
+    rows: [Answer.Part],
+    sink start: a,
+    work: (t, a) -> a
+  ) :: Result(a, Zypg.Failure) when t: Decode do
+    case Fields.missing(t, columns) do
+      nil ->
+        var d = RowDecoder.new(columns)
+
+        each(&d, t, rows, start, work)
+
+      name ->
+        {:error, {:row, %DecodeError{reason: {:missing, "#{name}"}}}}
+    end
+  end
+
+  fn each(
+    inout d: RowDecoder,
+    type t,
+    rows: [Answer.Part],
+    sink made: a,
+    work: (t, a) -> a
+  ) :: Result(a, Zypg.Failure) when t: Decode do
+    case rows do
+      [] ->
+        {:ok, made}
+
+      [part | rest] ->
+        d.bytes = part.bytes
+        with {:ok, more} <- inside(&d, t, part.start, part.stop, made, work) do
+          each(&d, t, rest, more, work)
+        end
+    end
+  end
+
+  fn inside(
+    inout d: RowDecoder,
+    type t,
+    at: Int,
+    stop: Int,
+    sink made: a,
+    work: (t, a) -> a
+  ) :: Result(a, Zypg.Failure) when t: Decode do
+    if (at >= stop) do
+      {:ok, made}
+    else
+      let next = Frames.beyond(d.bytes, at)
+
+      if (Octets.byte(d.bytes, at) == Answer.row()) do
+        RowDecoder.start(&d, at + 5, next)
+        let got: Result(t, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:ok, value} -> inside(&d, t, next, stop, work(value, made), work)
+          {:error, why} -> {:error, {:row, why}}
+        end
+      else
+        inside(&d, t, next, stop, made, work)
+      end
+    end
+  end
+
+  pub fn one(found: Result([t], Zypg.Failure)) :: Result(t, Zypg.Failure) do
+    case found do
+      {:ok, [only]} -> {:ok, only}
+      {:ok, []} -> {:error, :no_row}
+      {:ok, _} -> {:error, :many_rows}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  pub fn optional(found: Result([t], Zypg.Failure)) :: Result(t?, Zypg.Failure) do
+    case found do
+      {:ok, []} -> {:ok, nil}
+      {:ok, [only]} -> {:ok, only}
+      {:ok, _} -> {:error, :many_rows}
+      {:error, why} -> {:error, why}
+    end
+  end
+end

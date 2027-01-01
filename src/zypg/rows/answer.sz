@@ -1,0 +1,81 @@
+from zypg import { Zypg }
+from zypg.messages import { Cursor, Frames, Octets }
+
+# `count` is how many rows the command changed or gave. `portal` is what the server still holds. `all` has the answers
+# of a trip, with their places from 1. `ticket` and `broken` are for transactions.
+mod Answer do
+  # Messages in place, from `start` to `stop`. Messages with another letter may be between the rows.
+  pub struct Part do
+    bytes: Binary
+    start: Int
+    stop: Int
+  end
+
+  pub struct
+    columns: Array(Column),
+    rows: [Part] = [],
+    portal: String = "",
+    more: Bool = false,
+    count: Int = 0,
+    ticket: Int = 0,
+    broken: [Zypg.Failure] = [],
+    all: [Placed] = []
+
+  pub type Placed = {Int, Result(Answer, Zypg.Failure)}
+
+  pub fn new(ticket: Int = 0) :: Answer, do: %Answer{columns: Array.new(), ticket: ticket}
+
+  pub fn row() :: Int, do: 68
+  pub fn copied() :: Int, do: 100
+
+  pub fn kinds(body: Binary) :: Result([Int], Zypg.Failure) do
+    var c = Cursor.over(body)
+    let count = Cursor.int16(&c)
+
+    if (count < 0 or c.broken or Cursor.left(c) != count * 4) do
+      {:error, {:protocol, "a ParameterDescription of another size"}}
+    else
+      {:ok, List.map(List.range(0, count), fn at -> Octets.int32(body, 2 + at * 4) end)}
+    end
+  end
+
+  # Reads the number at the end of "INSERT 0 3". The text goes from `start` to the zero byte at `zero`.
+  pub fn counted(bytes: Binary, start: Int, zero: Int) :: Int, do: digits(bytes, start, zero - 1, 1, 0)
+
+  fn digits(bytes: Binary, start: Int, at: Int, worth: Int, found: Int) :: Int do
+    let letter = if (at < start), do: 0, else: Octets.byte(bytes, at)
+
+    cond do
+      letter == 32 -> found
+      letter < 48 or letter > 57 or worth > 100000000000000000 -> 0
+      true -> digits(bytes, start, at - 1, worth * 10, found + (letter - 48) * worth)
+    end
+  end
+
+  pub fn joined(rows: [Part], letter: Int) :: Binary do
+    let bodies = List.flat_map(rows, fn part -> bodies(part, letter, part.start, []) end)
+
+    Frames.joined(List.reverse(bodies), List.sum(List.map(bodies, fn body -> Binary.size(body) end)))
+  end
+
+  fn bodies(part: Part, letter: Int, at: Int, sink found: [Binary]) :: [Binary] do
+    if (at >= part.stop) do
+      List.reverse(found)
+    else
+      let next = Frames.beyond(part.bytes, at)
+      let wanted = Octets.byte(part.bytes, at) == letter
+
+      bodies(
+        part,
+        letter,
+        next,
+        if (wanted), do: [Binary.slice(part.bytes, at + 5, next - at - 5) | found], else: found
+      )
+    end
+  end
+
+  # ReadyForQuery: I is outside a transaction, and E in a failed one.
+  pub fn outside() :: Int, do: 73
+
+  pub fn failed_transaction() :: Int, do: 69
+end

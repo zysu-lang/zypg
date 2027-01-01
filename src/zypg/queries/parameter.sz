@@ -1,0 +1,212 @@
+from zypg import { Zypg }
+from zypg.messages import { Wire }
+from zypg.rows import { ArrayText, Column, Hexadecimal }
+
+mod Parameter do
+  # The format, 0 for text and 1 for binary, and the value, or nil for NULL. Only integers go in binary.
+  pub type Written = {Int, String?}
+
+  type Item = {:item, String} | {:array, String} | :null
+
+  # Each value has its size before it.
+  pub fn all(values: [Statement.Value], kinds: [Int]) :: Result(String, Zypg.Failure) do
+    let wanted = List.length(kinds)
+    let given = List.length(values)
+
+    if (given == wanted) do
+      var out = ""
+      let bad = each(&out, values, kinds, 1)
+
+      if (bad == nil), do: {:ok, out}, else: {:error, {:parameter, bad}}
+    else
+      {:error, {:parameter, "the question takes #{counted(wanted)}, and #{counted(given)} came"}}
+    end
+  end
+
+  fn counted(count: Int) :: String, do: if (count == 1), do: "1 value", else: "#{count} values"
+
+  # nil, or what is wrong with the first value that does not fit.
+  fn each(inout out: String, values: [Statement.Value], kinds: [Int], place: Int) :: String? do
+    case {values, kinds} do
+      {[value | rest], [kind | others]} ->
+        if (put(&out, value, kind)) do
+          each(&out, rest, others, place + 1)
+        else
+          "$#{place} is " <> unfit(value, kind, "$#{place}")
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  fn put(inout out: String, value: Statement.Value, kind: Int) :: Bool do
+    case value do
+      {:text, text} when not Column.plain?(kind) ->
+        out = Wire.sized(out, text)
+        true
+
+      {:int, number} when kind == 23 and number >= 0 and number <= 2147483647 ->
+        out = Wire.int32(String.appended(out, "\0\0\0\x04"), number)
+        true
+
+      {:int, number} when kind == 20 ->
+        out = Wire.int64(String.appended(out, "\0\0\0\x08"), number)
+        true
+
+      :null ->
+        out = Wire.int32(out, -1)
+        true
+
+      other ->
+        case written(other, kind) do
+          {_, text} when text != nil ->
+            out = Wire.sized(out, text)
+            true
+
+          _ ->
+            false
+        end
+    end
+  end
+
+  pub fn wrong(value: Statement.Value, kind: Int, place: String) :: String? do
+    var out = ""
+
+    if (put(&out, value, kind)), do: nil, else: "#{place} is " <> unfit(value, kind, place)
+  end
+
+  pub fn unfit(value: Statement.Value, kind: Int, place: String?) :: String do
+    let {own, _} = Scalar.of(value)
+    let instead = Scalar.instead(kind)
+    let what = "#{Column.title(kind)}, and #{title(value)}"
+    let advice = "#{what} is not changed into one: give #{instead}"
+
+    cond do
+      own == "" or instead == "" -> what <> " does not fit"
+      place == nil -> advice
+      true -> "#{advice}, or write #{place}::#{own}"
+    end
+  end
+
+  pub fn text(value: Statement.Value, kind: Int) :: {:text, String} | :null | :unfit do
+    case value do
+      {:list, _} ->
+        let written = text_only(written(value, kind))
+
+        if (written == nil), do: :unfit, else: {:text, written}
+
+      _ ->
+        case item(value, kind) do
+          nil -> :unfit
+          :null -> :null
+          {_, text} -> {:text, text}
+        end
+    end
+  end
+
+  # The value is not shown, because it may be a secret.
+  fn title(value: Statement.Value) :: String do
+    case value do
+      {:int, _} -> "this Int"
+      {:float, _} -> "a Float"
+      {:text, _} -> "a String"
+      {:bytes, _} -> "a Binary"
+      {:bool, _} -> "a Bool"
+      {:date, _} -> "a Date"
+      {:time, _} -> "a Time"
+      {:timestamp, _} -> "a Timestamp"
+      {:timestamptz, _} -> "a Timestamptz"
+      {:interval, _} -> "an Interval"
+      {:uuid, _} -> "a Uuid"
+      {:decimal, _} -> "a Decimal"
+      :null -> "nil"
+      {:list, _} -> "a list with these items"
+    end
+  end
+
+  fn written(value: Statement.Value, kind: Int) :: Written? do
+    case value do
+      :null -> {0, nil}
+      {:int, number} -> whole(number, kind)
+      {:bool, yes} -> if (kind == 16), do: {0, if (yes), do: "t", else: "f"}, else: nil
+      {:float, number} -> if (kind == 700 or kind == 701), do: {0, real(number)}, else: nil
+      {:text, text} -> if (Column.plain?(kind)), do: nil, else: {0, text}
+      {:bytes, bytes} -> if (kind == 17), do: {0, Hexadecimal.written(bytes)}, else: nil
+      {:list, items} -> listed(array(items, Column.element(kind), []), kind)
+      typed -> known(Scalar.of(typed), kind)
+    end
+  end
+
+  fn known(own: {String, String}, kind: Int) :: Written? do
+    let {type_name, text} = own
+
+    if (Scalar.kept?(type_name, kind)), do: {0, text}, else: nil
+  end
+
+  fn listed(text: String?, kind: Int) :: Written? do
+    let single = Column.element(kind) == -1 and not String.starts_with?(Column.title(kind), "the type")
+
+    if (text == nil or single), do: nil, else: {0, text}
+  end
+
+  fn whole(number: Int, kind: Int) :: Written? do
+    cond do
+      kind == 20 -> {1, Wire.int64("", number)}
+      kind == 23 and Int.between?(number, -2147483648, 2147483647) -> {1, Wire.int32("", number)}
+      kind == 21 and Int.between?(number, -32768, 32767) -> {1, Wire.int16("", number)}
+      kind == 26 and Int.between?(number, 0, 4294967295) -> {1, Wire.int32("", number)}
+      kind == 1700 -> {0, "#{number}"}
+      true -> nil
+    end
+  end
+
+  fn real(number: Float) :: String do
+    cond do
+      Float.nan?(number) -> "NaN"
+      Float.finite?(number) -> Float.show(number)
+      number > 0.0 -> "Infinity"
+      true -> "-Infinity"
+    end
+  end
+
+  # In an array of a type that is not known here only texts are accepted, and the server reads them.
+  fn array(items: [Statement.Value], element: Int, sink done: [Item]) :: String? do
+    case items do
+      [] ->
+        ArrayText.written(List.reverse(done))
+
+      [first | rest] ->
+        case item(first, element) do
+          nil -> nil
+          one -> array(rest, element, [one | done])
+        end
+    end
+  end
+
+  fn item(value: Statement.Value, element: Int) :: Item? do
+    let text = case value do
+      {:list, items} -> array(items, element, [])
+      {:int, number} -> if (whole(number, element) == nil), do: nil, else: "#{number}"
+      {:text, text} -> if (Column.plain?(element)), do: nil, else: text
+      {:bytes, bytes} -> if (element == 17), do: Hexadecimal.written(bytes), else: nil
+      other -> text_only(written(other, element))
+    end
+
+    case value do
+      :null -> :null
+      {:list, _} -> if (text == nil), do: nil, else: {:array, text}
+      _ -> if (text == nil), do: nil, else: {:item, text}
+    end
+  end
+
+  fn text_only(one: Written?) :: String? do
+    case one do
+      nil ->
+        nil
+
+      {_, text} ->
+        text
+    end
+  end
+end

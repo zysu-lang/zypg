@@ -1,0 +1,105 @@
+from zypg import { Zypg }
+from zypg.rows import { Fields }
+from zypg.queries import { Statement }
+from std.codec import { Codec, Encode, Encoder }
+
+mod CopyRow do
+  pub struct made: Statement
+
+  pub type Step =
+    | {:put, Statement.Value}
+    | {:name, String}
+    | :list
+    | :list_end
+    | :record
+    | {:refused, String}
+    | {:failed, String}
+
+  pub fn did(inout e: CopyRow, step: Step) :: :ok do
+    var made = e.made
+
+    case step do
+      {:put, value} -> Statement.put(&made, value)
+      {:name, name} -> Statement.named(&made, name)
+      :list -> Statement.listed(&made)
+      :list_end -> Statement.list_ended(&made)
+      :record -> Statement.opened(&made, "a record")
+      {:refused, what} -> Statement.refused(&made, what)
+      {:failed, why} -> Statement.failed(&made, why)
+    end
+    e.made = made
+    :ok
+  end
+
+  pub fn of(row: t) :: Result(Statement, Zypg.Failure) when t: Encode do
+    var e = %CopyRow{made: %Statement{}}
+
+    Encode.encode(row, &e)
+    let made = e.made
+
+    cond do
+      made.fault != nil -> {:error, {:parameter, made.fault}}
+      made.names == [] -> {:error, {:parameter, "the rows of a copy are records"}}
+      true -> {:ok, %Statement{made | names: List.reverse(made.names), values: List.reverse(made.values)}}
+    end
+  end
+end
+
+impl Encoder, for: CopyRow do
+  annotations struct_note: Codec.NoNote, type_note: Codec.NoNote,
+              field_note: Zypg.Column, variant_note: Codec.NoNote
+
+  compile fn field_key(record, field, note), do: Fields.named(field, note)
+
+  compile fn variant_key(union, variant, note), do: variant.tag
+
+  fn null(inout e), do: CopyRow.did(&e, {:put, :null})
+
+  fn bool(inout e, value), do: CopyRow.did(&e, {:put, {:bool, value}})
+
+  fn int(inout e, value), do: CopyRow.did(&e, {:put, {:int, value}})
+
+  fn uint64(inout e, value), do: CopyRow.did(&e, {:put, {:text, UInt64.show(value)}})
+
+  fn number_text(inout e, text), do: CopyRow.did(&e, {:put, {:text, text}})
+
+  fn float(inout e, value), do: CopyRow.did(&e, {:put, {:float, value}})
+
+  fn string(inout e, value), do: CopyRow.did(&e, {:put, {:text, value}})
+
+  fn binary(inout e, value), do: CopyRow.did(&e, {:put, {:bytes, value}})
+
+  fn scalar(inout e, kind, text, common), do: CopyRow.did(&e, {:put, Statement.scalar(kind, text)})
+
+  fn begin_list(inout e, count), do: CopyRow.did(&e, :list)
+
+  fn element(inout e, index), do: true
+
+  fn end_list(inout e, count), do: CopyRow.did(&e, :list_end)
+
+  fn begin_map(inout e, count), do: CopyRow.did(&e, {:refused, "a map"})
+
+  fn map_key(inout e, key, index), do: false
+
+  fn end_map(inout e, count), do: :ok
+
+  fn begin_record(inout e, name, fields, note), do: CopyRow.did(&e, :record)
+
+  fn field(inout e, key, index, absent, record, note) do
+    CopyRow.did(&e, {:name, key})
+    true
+  end
+
+  fn end_record(inout e, note), do: :ok
+
+  fn begin_variant(inout e, key, index, shape, payloads, note, variant) do
+    CopyRow.did(&e, {:refused, "a union"})
+    false
+  end
+
+  fn end_variant(inout e, shape, note), do: :ok
+
+  fn enum(inout e, key, index, note, variant), do: CopyRow.did(&e, {:put, {:text, key}})
+
+  fn fail(inout e, message), do: CopyRow.did(&e, {:failed, message})
+end

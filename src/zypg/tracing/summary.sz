@@ -1,0 +1,52 @@
+# A short name for the span of a question: the first word and the first table, "select users".
+mod Summary do
+  fn most() :: Int, do: 2000
+
+  pub fn of(sql: String) :: String do
+    case String.words(String.slice(sql, 0, Int.min(most(), String.byte_size(sql)))) do
+      [] ->
+        ""
+
+      [first | rest] ->
+        let word = name(first)
+        let table = if (List.member?(["update", "copy"], String.lower(word))), do: first_of(rest), else: named(rest)
+
+        if (table == "" or word == ""), do: word, else: "#{word} #{table}"
+    end
+  end
+
+  fn named(words: [String]) :: String do
+    case words do
+      [] -> ""
+
+      [word | rest] ->
+        let lower = String.lower(word)
+
+        if (lower == "from" or lower == "into"), do: first_of(rest), else: named(rest)
+    end
+  end
+
+  fn first_of(words: [String]) :: String do
+    case words do
+      [] -> ""
+      [word | _] -> name(word)
+    end
+  end
+
+  fn name(word: String) :: String, do: String.slice(word, 0, name_end(word, 0))
+
+  fn name_end(word: String, at: Int) :: Int do
+    if (at < Int.min(63, String.byte_size(word)) and of_name?(String.byte_at(word, at))) do
+      name_end(word, at + 1)
+    else
+      at
+    end
+  end
+
+  fn of_name?(byte: Int) :: Bool do
+    let letter = Int.between?(byte, 97, 122) or Int.between?(byte, 65, 90) or byte >= 128
+    let sign = byte == 95 or byte == 46 or byte == 34
+
+    letter or sign or Int.between?(byte, 48, 57)
+  end
+end

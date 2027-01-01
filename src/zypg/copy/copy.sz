@@ -1,0 +1,205 @@
+from zypg import { Zypg }
+from std.codec import { Encode }
+from zypg.messages import { Messages }
+from zypg.pool import { Direct, Pool }
+from zypg.rows import { Answer, Column }
+from zypg.connection import { Connection }
+from zypg.queries import { Parameter, Request, Statement }
+
+# COPY in the text format: the server gives the types of the columns, and each value is written for its own.
+mod Copy do
+  fn part_size() :: Int, do: 65536
+
+  pub fn rows(db: Zypg, table: String, rows: [t], within_ms: Int) :: Result(Int, Zypg.Failure) when t: Encode do
+    case rows do
+      [] ->
+        {:ok, 0}
+
+      [first | _] ->
+        with {:ok, one} <- CopyRow.of(first) do
+          let names = one.names
+          let list = String.join(List.map(names, fn name -> Statement.quoted(name) end), ", ")
+          let asked = %Statement{sql: "select #{list} from #{table}"}
+          let copy = %Statement{sql: "copy #{table} (#{list}) from stdin"}
+
+          with {:ok, seen} <- Zypg.reached(db, :question, asked, within_ms, part: :described),
+               {:ok, parts} <- written(rows, names, Array.to_list(seen.columns), 1, "", []),
+               {:ok, answer} <- Zypg.reached(db, :question, copy, within_ms, part: {:lines, parts}) do
+            {:ok, answer.count}
+          end
+        end
+    end
+  end
+
+  fn written(
+    rows: [t],
+    names: [String],
+    columns: [Column],
+    place: Int,
+    sink part: String,
+    sink done: [String]
+  ) :: Result([String], Zypg.Failure) when t: Encode do
+    case rows do
+      [] ->
+        {:ok, List.reverse([Messages.copied(), Messages.lines(part) | done])}
+
+      [row | rest] ->
+        with {:ok, made} <- CopyRow.of(row), {:ok, longer} <- line(part, made, names, columns, place) do
+          if (String.byte_size(longer) >= part_size()) do
+            written(rest, names, columns, place + 1, "", [Messages.lines(longer) | done])
+          else
+            written(rest, names, columns, place + 1, longer, done)
+          end
+        end
+    end
+  end
+
+  # A custom Encode may give other fields in each row, so check each one.
+  fn line(
+    sink part: String,
+    row: Statement,
+    names: [String],
+    columns: [Column],
+    place: Int
+  ) :: Result(String, Zypg.Failure) do
+    if (row.names != names or List.length(row.values) != List.length(columns)) do
+      {:error, {:parameter, "row #{place} has other fields than the first"}}
+    else
+      values(part, List.zip(row.values, columns), place, true)
+    end
+  end
+
+  fn values(
+    sink part: String,
+    pairs: [{Statement.Value, Column}],
+    place: Int,
+    first: Bool
+  ) :: Result(String, Zypg.Failure) do
+    case pairs do
+      [] ->
+        {:ok, String.byte_appended(part, 10)}
+
+      [{value, column} | rest] ->
+        let before = if (first), do: part, else: String.byte_appended(part, 9)
+
+        case Parameter.text(value, column.kind) do
+          :null -> values(String.appended(before, "\\N"), rest, place, false)
+          {:text, text} -> values(escaped(before, text, 0, 0), rest, place, false)
+          :unfit -> {:error, {:parameter, "row #{place}, #{column.name}: " <> Parameter.unfit(value, column.kind, nil)}}
+        end
+    end
+  end
+
+  # COPY escapes with a backslash. `start` is the first byte not written yet.
+  fn escaped(sink out: String, text: String, start: Int, at: Int) :: String do
+    if (at == String.byte_size(text)) do
+      String.appended(out, String.slice(text, start, at - start))
+    else
+      let letter = case String.byte_at(text, at) do
+        92 -> "\\\\"
+        9 -> "\\t"
+        10 -> "\\n"
+        13 -> "\\r"
+        _ -> ""
+      end
+
+      if (letter == "") do
+        escaped(out, text, start, at + 1)
+      else
+        let before = String.appended(out, String.slice(text, start, at - start))
+
+        escaped(String.appended(before, letter), text, at + 1, at + 1)
+      end
+    end
+  end
+
+  pub fn fold(db: Zypg, sql: String, start: a, work: (Binary, a) -> a, within_ms: Int) :: Result(a, Zypg.Failure) do
+    if (not String.starts_with?(String.lower(String.trim_start(sql)), "copy")) do
+      {:error, {:parameter, "copy_fold takes a COPY ... TO STDOUT"}}
+    else
+      case db.place do
+        {:connection, process} ->
+          let q = Request.made(:question, db.ticket, %Statement{sql: sql}, self(), within_ms, part: :out)
+
+          folded(process, db.ticket, Connection.ask(process, q), start, work, within_ms)
+
+        # The caller keeps the connection from the first part to the last.
+        {:pool, door} ->
+          with {:ok, {held, c}} <- Pool.lent(door, db.wait_ms) do
+            given(held, c, giving(sql, within_ms), start, work, within_ms)
+          end
+
+        {:held, cell} ->
+          let q = giving(sql, within_ms)
+
+          with {:ok, {held, c}} <- Pool.rested(cell, q) do
+            given(held, c, Pool.late(q), start, work, within_ms)
+          end
+      end
+    end
+  end
+
+  fn giving(sql: String, within_ms: Int) :: Request do
+    Request.made(:question, 0, %Statement{sql: sql}, self(), within_ms, part: :out)
+  end
+
+  fn given(
+    sink held: Pool.Held,
+    sink c: Connection,
+    sink q: Request,
+    start: a,
+    work: (Binary, a) -> a,
+    within_ms: Int
+  ) :: Result(a, Zypg.Failure) do
+    var mine = c
+    let done = Direct.asked(&mine, q)
+
+    parted(held, mine, done, start, work, within_ms)
+  end
+
+  fn parted(
+    sink held: Pool.Held,
+    sink c: Connection,
+    sink done: Direct.Done,
+    made: a,
+    work: (Binary, a) -> a,
+    within_ms: Int
+  ) :: Result(a, Zypg.Failure) do
+    case done do
+      {:part, w, part} ->
+        let next = work(joined(part.rows), made)
+        var mine = c
+        let after_it = Direct.more(&mine, w, within_ms)
+
+        parted(held, mine, after_it, next, work, within_ms)
+
+      last ->
+        with {:ok, answer} <- Pool.ended(held, c, last) do
+          {:ok, if (answer.rows == []), do: made, else: work(joined(answer.rows), made)}
+        end
+    end
+  end
+
+  fn folded(
+    process: Pid(Connection.Message),
+    ticket: Int,
+    reached: Connection.Reached,
+    start: a,
+    work: (Binary, a) -> a,
+    within_ms: Int
+  ) :: Result(a, Zypg.Failure) do
+    with {:ok, answer} <- reached do
+      let made = if (answer.rows == []), do: start, else: work(joined(answer.rows), start)
+
+      if (answer.more) do
+        let q = Request.made(:question, ticket, %Statement{}, self(), within_ms, part: :more)
+
+        folded(process, ticket, Connection.ask(process, q), made, work, within_ms)
+      else
+        {:ok, made}
+      end
+    end
+  end
+
+  fn joined(rows: [Answer.Part]) :: Binary, do: Answer.joined(rows, Answer.copied())
+end

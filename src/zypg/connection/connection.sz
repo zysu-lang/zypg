@@ -1,0 +1,709 @@
+from zypg import { Zypg }
+from std.text import { Base64 }
+from zypg.pool import { Owner }
+from zypg.rows import { Answer }
+from zypg.sign_in import { SignIn }
+from std.os import { Processes, Random }
+from std.os.Processes import { ExitReason }
+from zypg.messages import { Frames, Messages }
+from zypg.queries import { Prepared, Request, Statement }
+
+# Only this process writes and uses the TLS. Another one reads the socket, so this one can always hear questions, deaths
+# and timeouts. Exchange decides the steps of a question, and this does them.
+mod Connection do
+  pub type Reached = Result(Answer, Zypg.Failure)
+
+  pub type Message =
+    | {:run, Request, Reply(Reached)}
+    | {:bytes, Binary}
+    | {:lost, Zypg.Failure}
+    | {:close, Reply(Reached)}
+    | {:hear, Ear}
+    | {:unhear, Int}
+    | {:DOWN, AnyPid, ExitReason}
+    | {:EXIT, AnyPid, ExitReason}
+
+  # What a question changes is directly in this record: a nested one would be copied each time.
+  pub struct
+    line: Line.Line,
+    frames: Frames,
+    cancel: Cancel.Kept,
+    limits: Limits,
+    prepared: Prepared,
+    state: Int,
+    much: Bool = false,
+    portals: Int = 0,
+    tickets: Int = 0,
+    owner: Owner? = nil,
+    reader: Pid(Reader.Message)? = nil,
+    ears: [Ear] = [],
+    waiting: [Waiting.Asked] = [],
+    leaving: Bool = false,
+    closers: [Reply(Reached)] = []
+
+  pub struct Limits do
+    answer_bytes: Int
+    statements: Int
+    listen_ms: Int
+  end
+
+  fn largest() :: Int, do: 67108864
+
+  fn write_ms() :: Int, do: 15000
+
+  # Ends when `owner` fails. It gets that as a message, because the server must be told too.
+  pub fn open(settings: Zypg.Settings, owner: Pid(x)) :: Result(Pid(Message), Zypg.Failure) do
+    with {:ok, made} <- made(settings) do
+      let process: Pid(Message) = spawn fn -> started(made) end
+
+      Processes.tie(process, owner)
+      {:ok, process}
+    end
+  end
+
+  # A signed-in connection without a process, as a pool lends it. Each server gets a share of the time left.
+  pub fn made(settings: Zypg.Settings) :: Result(Connection, Zypg.Failure) do
+    let first = %Zypg.Host{name: settings.host, port: settings.port}
+
+    tried(settings, [first | settings.others], Request.now_ms() + settings.connect_ms, [])
+  end
+
+  fn tried(
+    settings: Zypg.Settings,
+    hosts: [Zypg.Host],
+    due: Int,
+    sink told: [String]
+  ) :: Result(Connection, Zypg.Failure) do
+    case hosts do
+      [] ->
+        {:error, {:hosts, List.reverse(told)}}
+
+      [host | rest] ->
+        let now = Request.now_ms()
+        let one = %Zypg.Settings{settings | host: host.name, port: host.port, others: []}
+
+        case opened(one, now + (due - now) / List.length(hosts)) do
+          {:error, why} when (rest != [] or told != []) and elsewhere?(why) ->
+            tried(settings, rest, due, ["#{host.name}:#{host.port}: #{Zypg.show(why)}" | told])
+
+          found ->
+            found
+        end
+    end
+  end
+
+  # A server that refused the user or the password speaks for all of them.
+  fn elsewhere?(why: Zypg.Failure) :: Bool do
+    case why do
+      :only_reads -> true
+      {:host, _} -> true
+      {:network, _} -> true
+      {:tls, _} -> true
+      {:server, error} -> String.starts_with?(error.code, "57P0")
+      _ -> false
+    end
+  end
+
+  fn opened(settings: Zypg.Settings, due: Int) :: Result(Connection, Zypg.Failure) do
+    with {:ok, line} <- Line.open(settings, due) do
+      case signed_in(line, settings, due) do
+        {:ok, signed} ->
+          {:ok, signed}
+
+        {:error, why} ->
+          Line.close(line)
+          {:error, why}
+      end
+    end
+  end
+
+  # No timeout here: the connection keeps the time, because it must tell the server.
+  pub fn ask(process: Pid(Message), q: Request) :: Reached do
+    case try_call(process, fn r -> {:run, q, r} end, timeout: -1) do
+      {:ok, reached} -> reached
+      {:error, _} -> {:error, :gone}
+    end
+  end
+
+  pub fn close(process: Pid(Message)) :: :ok do
+    let _ = try_call process, fn r -> {:close, r} end, timeout: -1
+
+    :ok
+  end
+
+  fn signed_in(line: Line.Line, settings: Zypg.Settings, due: Int) :: Result(Connection, Zypg.Failure) do
+    with {:ok, welcome} <- SignIn.run(line, settings, due),
+         {:ok, _} <- SignIn.fit(line, settings.needs, welcome),
+         {:ok, mark} <- marked(),
+         {:ok, free} <- Line.unlimited(line, write_ms()) do
+      let cancel = [%Cancel{settings: settings, process: welcome.process, secret: welcome.secret}]
+      let limits = %Limits{
+        answer_bytes: settings.answer_bytes,
+        statements: settings.statements,
+        listen_ms: settings.listen_ms
+      }
+
+      {
+        :ok,
+        %Connection{
+          line: free,
+          frames: Frames.grown(welcome.frames, largest()),
+          cancel: cancel,
+          limits: limits,
+          prepared: Prepared.new(settings.statements, mark),
+          state: Answer.outside()
+        }
+      }
+    end
+  end
+
+  # Makes the statement names of this connection unique.
+  fn marked() :: Result(String, Zypg.Failure) do
+    case Random.bytes(9) do
+      nil -> {:error, {:sign_in, "the system gives no random bytes"}}
+      bytes -> {:ok, Base64.encode_url(bytes)}
+    end
+  end
+
+  fn started(sink c: Connection) :: :ok receives Message do
+    let me = self()
+    let socket = Line.socket_of(c.line)
+    let reader: Pid(Reader.Message) = spawn_link fn -> Reader.run(socket, me) end
+
+    Processes.trap_exits()
+    idle(%Connection{c | reader: reader})
+  end
+
+  fn reading(c: Connection, what: Reader.Message) :: :ok do
+    case c.reader do
+      nil ->
+        :ok
+
+      reader ->
+        send reader, what
+        :ok
+    end
+  end
+
+  fn hearing(sink c: Connection, sink ear: Ear) :: Connection receives Message do
+    Processes.monitor(ear.who)
+    %Connection{c | ears: [ear | c.ears]}
+  end
+
+  fn deaf(sink c: Connection, gone: (Ear) -> Bool) :: Connection do
+    case c.ears do
+      [] -> c
+      ears -> %Connection{c | ears: List.filter(ears, fn ear -> not gone(ear) end)}
+    end
+  end
+
+  fn idle(sink c: Connection) :: :ok receives Message do
+    if (c.leaving), do: left(c), else: awake(c)
+  end
+
+  fn awake(sink c: Connection) :: :ok receives Message do
+    let ticket = if (c.owner == nil), do: 0, else: c.owner.ticket
+    var mine = c
+    let waiting = mine.waiting
+
+    mine.waiting = []
+    let {next, rest} = Waiting.next(Waiting.in_time(waiting, Request.now_ms()), ticket, [])
+
+    mine.waiting = rest
+
+    case next do
+      nil -> resting(mine)
+      {q, r} -> chosen(mine, q, r)
+    end
+  end
+
+  fn resting(sink c: Connection) :: :ok receives Message do
+    case next(if (alone?(c)), do: c.limits.listen_ms, else: wait_ms(c, 0)) do
+      nil -> rested(c)
+      {:run, q, r} -> idle(admitted(c, q, r))
+      {:bytes, bytes} -> unasked(c, bytes)
+      {:lost, _} -> released(c)
+      {:close, r} -> left(%Connection{c | closers: [r]})
+      {:DOWN, who, why} -> missed(deaf(c, fn ear -> ear.who == who end), who, why)
+      {:EXIT, _, _} -> left(c)
+      {:hear, ear} -> resting(hearing(c, ear))
+      {:unhear, id} -> resting(deaf(c, fn ear -> ear.id == id end))
+    end
+  end
+
+  fn next(ms: Int?) :: Message? receives Message do
+    if (ms == nil) do
+      receive do
+        message -> message
+      end
+    else
+      receive do
+        message -> message
+      after
+        ms -> nil
+      end
+    end
+  end
+
+  # A listener never writes, so it would not notice a cut network.
+  fn alone?(c: Connection) :: Bool do
+    List.length(c.ears) > 0 and c.owner == nil and c.waiting == [] and c.limits.listen_ms > 0
+  end
+
+  fn rested(sink c: Connection) :: :ok receives Message do
+    if (alone?(c)) do
+      let q = Request.made(:question, 0, %Statement{}, self(), Work.stop_ms())
+
+      sent(c, Work.of(q, :nobody), Messages.ready(""))
+    else
+      idle(c)
+    end
+  end
+
+  fn admitted(sink c: Connection, sink q: Request, sink r: Reply(Reached)) :: Connection receives Message do
+    let why = refusal(c.owner, q)
+
+    if (why != nil) do
+      reply r, {:error, why}
+      c
+    else
+      if (c.owner == nil or c.owner.who != q.who), do: Processes.monitor(q.who)
+      %Connection{c | waiting: c.waiting ++ [{q, r}]}
+    end
+  end
+
+  fn refusal(owner: Owner?, q: Request) :: Zypg.Failure? do
+    cond do
+      q.part == :more -> {:parameter, "no COPY is open"}
+
+      q.ticket != 0 and (owner == nil or owner.ticket != q.ticket) -> :transaction_ended
+
+      q.ticket == 0 and owner != nil and owner.who == q.who and not owner.dead ->
+        {:parameter, "in a transaction, ask with what it gives"}
+
+      true -> nil
+    end
+  end
+
+  fn missed(sink c: Connection, who: AnyPid, why: ExitReason) :: :ok receives Message do
+    if (c.owner != nil and c.owner.who == who) do
+      Owner.ended(why)
+      undone(c)
+    else
+      resting(%Connection{c | waiting: Waiting.without(c.waiting, who, [])})
+    end
+  end
+
+  fn chosen(sink c: Connection, sink q: Request, sink r: Reply(Reached)) :: :ok receives Message do
+    case q.kind do
+      :question -> asked(c, q, {:to, r})
+      :begin -> owned(c, q, r)
+      :commit -> closing(c, q, r, "commit")
+      :rollback -> closing(c, q, r, "rollback")
+    end
+  end
+
+  # With a COPY out, the socket is read one part at a time.
+  fn asked(sink c: Connection, sink q: Request, sink to: Work.Listener) :: :ok receives Message do
+    if (q.part == :out), do: reading(c, :step)
+    var mine = c
+    var w = Work.of(q, to)
+    let next = Exchange.asked(&mine, &w)
+
+    stepped(mine, w, next, false)
+  end
+
+  # `came` is true when the step follows what the server said.
+  fn stepped(sink c: Connection, sink w: Work, sink next: Exchange.Next, came: Bool) :: :ok receives Message do
+    case next do
+      {:send, out} ->
+        if (came and w.out), do: reading(c, :go)
+        sent(c, w, out)
+
+      :hear ->
+        if (came and w.out), do: reading(c, :go)
+        busy(c, w)
+
+      # Nobody reads until the caller wants more, so the server waits too.
+      :give ->
+        var mine = w
+        let part = Work.part(&mine)
+
+        let to = mine.to
+
+        mine.to = :nobody
+        Work.answered(to, {:ok, part})
+        busy(c, mine)
+
+      {:stop, why} ->
+        if (came and w.out), do: reading(c, :go)
+        stopping(c, w, why)
+
+      :rest ->
+        busy(c, w)
+
+      :over ->
+        finished(c, w)
+
+      {:broken, why} ->
+        ended(c, w, why)
+    end
+  end
+
+  fn owned(sink c: Connection, sink q: Request, sink r: Reply(Reached)) :: :ok receives Message do
+    let ticket = c.tickets + 1
+    let begin = if (q.statement.sql == nil), do: "begin", else: q.statement.sql
+
+    reply r, {:ok, Answer.new(ticket: ticket)}
+    idle(%Connection{c | owner: %Owner{who: q.who, ticket: ticket, begin: begin}, tickets: ticket})
+  end
+
+  # A transaction that asked nothing was never sent to the server.
+  fn closing(sink c: Connection, sink q: Request, sink r: Reply(Reached), sql: String) :: :ok receives Message do
+    if (c.owner == nil or not c.owner.begun) do
+      let free = disowned(c, q.who)
+
+      reply r, {:ok, Answer.new()}
+      idle(free)
+    else
+      sent(c, Work.of(q, {:to, r}), Messages.command(sql))
+    end
+  end
+
+  fn undone(sink c: Connection) :: :ok receives Message do
+    if (c.owner != nil and not c.owner.begun) do
+      idle(disowned(c, self()))
+    else
+      let q = Request.made(:rollback, 0, %Statement{}, self(), Work.stop_ms())
+
+      sent(c, Work.of(q, :nobody), Messages.command("rollback"))
+    end
+  end
+
+  fn disowned(sink c: Connection, asker: AnyPid) :: Connection receives Message do
+    let ticket = if (c.owner == nil), do: -1, else: c.owner.ticket
+
+    if (c.owner != nil), do: unwatched(c, c.owner.who)
+    unwatched(c, asker)
+    %Connection{c | waiting: Waiting.after_end(c.waiting, ticket, []), owner: nil}
+  end
+
+  # Keeps watching a process that has another question here: after a timeout it may ask
+  # again before the server is ready.
+  fn unwatched(c: Connection, who: AnyPid) :: :ok receives Message do
+    Processes.demonitor(who)
+    if (Waiting.asked_by?(c.waiting, who)), do: Processes.monitor(who), else: :ok
+  end
+
+  fn unasked(sink c: Connection, sink bytes: Binary) :: :ok receives Message do
+    var mine = c
+
+    if (Exchange.arrived(&mine, bytes) == nil and Exchange.unasked(&mine)), do: resting(mine), else: released(mine)
+  end
+
+  fn sent(sink c: Connection, sink w: Work, sink out: String) :: :ok receives Message do
+    case Line.write(c.line, out) do
+      {:ok, _} -> busy(c, w)
+      {:error, why} -> ended(c, w, why)
+    end
+  end
+
+  # A server that sends rows is never quiet, so check this on each turn.
+  fn busy(sink c: Connection, sink w: Work) :: :ok receives Message do
+    if (w.stop != nil and Work.again?(w.stop, Request.now_ms())), do: stopping_again(c, w), else: waiting(c, w)
+  end
+
+  fn waiting(sink c: Connection, sink w: Work) :: :ok receives Message do
+    let own = if (w.stop == nil) do
+      w.due
+    else
+      Work.stop_at(w.stop, if (w.to == :nobody), do: w.stop.due, else: w.stop.tell)
+    end
+
+    case next(if (w.lines != []), do: 0, else: wait_ms(c, own)) do
+      nil ->
+        late(c, w)
+
+      {:bytes, bytes} ->
+        heard(c, w, bytes)
+
+      {:run, q, r} ->
+        cond do
+          c.leaving ->
+            gone(r)
+            busy(c, w)
+
+          w.held and q.who == w.request.who ->
+            taken_on(c, w, q, r)
+
+          needless?(c, w, q) ->
+            let_go(c, w, r)
+
+          true ->
+            busy(admitted(c, q, r), w)
+        end
+
+      {:hear, ear} ->
+        busy(hearing(c, ear), w)
+
+      {:unhear, id} ->
+        busy(deaf(c, fn ear -> ear.id == id end), w)
+
+      {:lost, why} ->
+        ended(c, w, why)
+
+      {:close, r} ->
+        abandoned(%Connection{c | closers: [r | c.closers]}, w)
+
+      {:DOWN, who, why} ->
+        fallen(deaf(c, fn ear -> ear.who == who end), w, who, why)
+
+      {:EXIT, _, _} ->
+        abandoned(c, w)
+    end
+  end
+
+  # A rollback of a transaction whose question is being stopped, when its caller already got the reason.
+  fn needless?(c: Connection, w: Work, q: Request) :: Bool do
+    q.kind == :rollback and w.stop != nil and w.to == :nobody and w.request.kind == :question and c.owner != nil and
+      c.owner.ticket == q.ticket
+  end
+
+  # The transaction has no owner now, and is rolled back when the server is ready. The caller does not wait.
+  fn let_go(sink c: Connection, sink w: Work, sink r: Reply(Reached)) :: :ok receives Message do
+    reply r, {:ok, Answer.new()}
+    busy(orphaned(c), w)
+  end
+
+  fn orphaned(sink c: Connection) :: Connection do
+    case c.owner do
+      nil -> c
+      owner -> %Connection{c | owner: %Owner{owner | dead: true}}
+    end
+  end
+
+  fn taken_on(sink c: Connection, sink w: Work, sink q: Request, sink r: Reply(Reached)) :: :ok receives Message do
+    if (q.part == :more) do
+      reading(c, :go)
+      busy(c, %Work{w | due: q.due, to: {:to, r}, held: false})
+    else
+      reply r, {:error, {:parameter, "a COPY that did not end has the connection; ask with another one"}}
+      busy(c, w)
+    end
+  end
+
+  fn wait_ms(c: Connection, own: Int) :: Int? do
+    let due = Waiting.first_due(c.waiting, own)
+
+    if (due == 0), do: nil, else: Int.max(0, due - Request.now_ms())
+  end
+
+  fn late(sink c: Connection, sink w: Work) :: :ok receives Message do
+    let now = Request.now_ms()
+    let mine = %Connection{c | waiting: Waiting.in_time(c.waiting, now)}
+
+    cond do
+      w.stop != nil and w.to != :nobody and w.stop.tell <= now -> busy(mine, unheard(w))
+      w.stop != nil and w.stop.due <= now -> ended(mine, w, :timeout)
+      w.stop == nil and w.due != 0 and w.due <= now -> stopping(mine, w, :late)
+      w.lines != [] -> poured(mine, w)
+      true -> busy(mine, w)
+    end
+  end
+
+  fn unheard(sink w: Work) :: Work do
+    var mine = w
+    let to = mine.to
+    let why = if (mine.stop == nil), do: :timeout, else: Work.stopped(mine.stop.why)
+
+    mine.to = :nobody
+    Work.answered(to, {:error, Work.unanswered(mine, why)})
+    mine
+  end
+
+  fn poured(sink c: Connection, sink w: Work) :: :ok receives Message do
+    var going = w
+    let next = Exchange.poured(&going)
+
+    stepped(c, going, next, false)
+  end
+
+  fn stopping(sink c: Connection, sink w: Work, why: Work.Why) :: :ok receives Message do
+    let canceller = canceller(c, why)
+    let now = Request.now_ms()
+    let stop = %Work.Stop{why: why, canceller: canceller, due: now + Work.stop_ms(), tell: Work.tell_at(w, why, now)}
+
+    if (w.held), do: reading(c, :go)
+    var going = w
+    let next = Exchange.stopped(&going, stop)
+
+    stepped(c, going, next, false)
+  end
+
+  # A request that may still arrive would stop another question, so the connection ends.
+  fn canceller(c: Connection, why: Work.Why) :: AnyPid receives Message do
+    let cancel = c.cancel
+    let me = self()
+
+    spawn_monitor fn ->
+      if (not Cancel.sent(cancel)) do
+        send me, {:lost, Work.stopped(why)}
+      end
+      :ok
+    end
+  end
+
+  fn stopping_again(sink c: Connection, sink w: Work) :: :ok receives Message do
+    if (w.stop == nil) do
+      busy(c, w)
+    else
+      let canceller = canceller(c, w.stop.why)
+
+      busy(c, %Work{w | stop: %Work.Stop{w.stop | canceller: canceller, sent: false}})
+    end
+  end
+
+  fn fallen(sink c: Connection, sink w: Work, who: AnyPid, why: ExitReason) :: :ok receives Message do
+    cond do
+      w.stop != nil and w.stop.canceller == who ->
+        let over = %Work{w | stop: Work.heard_nothing(w.stop)}
+
+        if (over.ready), do: rested_enough(c, over), else: busy(c, over)
+
+      c.owner != nil and c.owner.who == who ->
+        if (not c.owner.dead), do: Owner.ended(why)
+        let orphan = %Connection{c | owner: %Owner{c.owner | dead: true}}
+
+        needless(orphan, if (w.request.who == who), do: %Work{w | to: :nobody}, else: w)
+
+      w.request.who == who ->
+        needless(c, %Work{w | to: :nobody})
+
+      true ->
+        busy(%Connection{c | waiting: Waiting.without(c.waiting, who, [])}, w)
+    end
+  end
+
+  fn rested_enough(sink c: Connection, sink w: Work) :: :ok receives Message do
+    var mine = c
+    var going = w
+    let next = Exchange.finished(&mine, &going)
+
+    stepped(mine, going, next, false)
+  end
+
+  # Nobody needs the answer. A question is stopped, but a commit or a rollback may finish.
+  fn needless(sink c: Connection, sink w: Work) :: :ok receives Message do
+    if (w.request.kind == :question and w.stop == nil), do: stopping(c, w, :dead), else: busy(c, w)
+  end
+
+  fn heard(sink c: Connection, sink w: Work, sink bytes: Binary) :: :ok receives Message do
+    var mine = c
+    var going = w
+
+    case Exchange.arrived(&mine, bytes) do
+      nil ->
+        let next = Exchange.heard(&mine, &going)
+
+        stepped(mine, going, next, true)
+
+      why ->
+        ended(mine, going, why)
+    end
+  end
+
+  fn finished(sink c: Connection, sink w: Work) :: :ok receives Message do
+    if (w.out), do: reading(c, :free)
+    case w.request.kind do
+      :question -> settled(c, w)
+      _ -> over(c, w)
+    end
+  end
+
+  fn over(sink c: Connection, sink w: Work) :: :ok receives Message do
+    var mine = w
+    let reached = Exchange.ended(c, &mine)
+    let %Work{request: q, to: to} = mine
+    let free = disowned(c, q.who)
+
+    Work.answered(to, reached)
+    idle(free)
+  end
+
+  fn settled(sink c: Connection, sink w: Work) :: :ok receives Message do
+    let asker = w.request.who
+    let owner = c.owner
+
+    if (owner == nil or owner.who != asker), do: unwatched(c, asker)
+    var mine = c
+    var answered = w
+    let left = Exchange.settled(&mine, &answered)
+
+    case left do
+      :kept -> idle(told(mine, answered))
+      :undo -> undone(told(mine, answered))
+      :freed -> idle(told(disowned(mine, asker), answered))
+      :freed_after -> idle(disowned(told(mine, answered), if (owner == nil), do: asker, else: owner.who))
+    end
+  end
+
+  fn told(sink c: Connection, sink w: Work) :: Connection do
+    let reached = Work.reached(w)
+
+    Work.answered(w.to, reached)
+    c
+  end
+
+  # An error that the server sent before it closed says more than the socket. If the server
+  # did not close, it may still work.
+  fn ended(sink c: Connection, sink w: Work, sink why: Zypg.Failure) :: :ok do
+    let known = if (w.fault == nil), do: why, else: w.fault
+
+    if (why == {:network, :closed}), do: Line.close(c.line), else: Cancel.last(c.cancel, c.line)
+    parted(c)
+    let told = Work.unanswered(w, known)
+
+    Work.answered(w.to, {:error, told})
+  end
+
+  fn left(sink c: Connection) :: :ok do
+    let _ = Line.write(c.line, Messages.goodbye())
+
+    released(c)
+  end
+
+  # A busy server does not notice that the client left. So stop it first, and close when it is
+  # ready. Callers are told at once.
+  fn abandoned(sink c: Connection, sink w: Work) :: :ok receives Message do
+    var mine = c
+    var alone = w
+    let to = alone.to
+    let waiting = mine.waiting
+
+    alone.to = :nobody
+    mine.waiting = []
+    mine.leaving = true
+    Work.answered(to, {:error, Work.unanswered(alone, :gone)})
+    Waiting.refused(waiting, :gone)
+    if (alone.stop == nil), do: stopping(mine, alone, :dead), else: busy(mine, alone)
+  end
+
+  fn gone(sink r: Reply(Reached)) :: :ok do
+    reply r, {:error, :gone}
+    :ok
+  end
+
+  fn released(sink c: Connection) :: :ok do
+    Line.close(c.line)
+    parted(c)
+  end
+
+  fn parted(sink c: Connection) :: :ok do
+    let closers = c.closers
+
+    reading(c, :stop)
+    Ear.lost(c.ears)
+    Waiting.refused(c.waiting, :gone)
+    List.each(closers, fn r -> gone(r) end)
+  end
+end

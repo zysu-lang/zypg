@@ -1,0 +1,152 @@
+from zypg import { Zypg }
+from zypg.rows import { Answer }
+from zypg.tracing import { Traced }
+from zypg.queries import { Statement }
+
+mod Transaction do
+  pub fn run(
+    db: Zypg,
+    work: (Zypg) -> {:commit, t} | {:rollback, e},
+    isolation: Zypg.Isolation?,
+    tries: Int
+  ) :: Zypg.Outcome(t, e) do
+    case begin(db, isolation) do
+      {:error, why} -> {:error, why}
+      {:ok, tx} -> decided(db, tx, work, isolation, tries)
+    end
+  end
+
+  # Only the outermost runs again: a nested one would see the same data.
+  fn decided(
+    db: Zypg,
+    tx: Zypg,
+    work: (Zypg) -> {:commit, t} | {:rollback, e},
+    isolation: Zypg.Isolation?,
+    tries: Int
+  ) :: Zypg.Outcome(t, e) do
+    let more = tries > 1 and tx.level == 0
+
+    case work(tx) do
+      {:commit, value} ->
+        case commit(tx) do
+          :ok ->
+            {:ok, value}
+
+          {:error, why} ->
+            # A nested one that could not be kept is undone by now. This removes its savepoint.
+            let _ = if (tx.level > 0), do: rollback(tx), else: {:error, why}
+
+            if (more and again?(why)), do: run(db, work, isolation, tries - 1), else: {:error, why}
+        end
+
+      {:rollback, why} ->
+        if (undone_by_another?(rollback(tx)) and more) do
+          run(db, work, isolation, tries - 1)
+        else
+          {:rollback, why}
+        end
+    end
+  end
+
+  fn again?(why: Zypg.Failure) :: Bool, do: why == :serialization_failure or why == :deadlock_detected
+
+  fn undone_by_another?(done: Result(Answer, Zypg.Failure)) :: Bool do
+    case done do
+      {:ok, answer} -> List.any?(answer.broken, fn why -> again?(why) end)
+      {:error, _} -> false
+    end
+  end
+
+  pub fn begin(db: Zypg, isolation: Zypg.Isolation?) :: Result(Zypg, Zypg.Failure) do
+    let level = db.level + 1
+
+    cond do
+      db.ticket == 0 ->
+        started(db, "begin" <> written(isolation))
+
+      isolation != nil ->
+        {:error, {:parameter, "a transaction inside another has the isolation of that one"}}
+
+      true ->
+        with {:ok, _} <- inside(db, "savepoint zypg_#{level}") do
+          {:ok, %Zypg{db | level: level}}
+        end
+    end
+  end
+
+  fn started(db: Zypg, begin: String) :: Result(Zypg, Zypg.Failure) do
+    case db.place do
+      {:connection, _} ->
+        with {:ok, answer} <- Zypg.reached(db, :begin, %Statement{sql: begin}, db.answer_ms) do
+          {:ok, %Zypg{db | ticket: answer.ticket}}
+        end
+
+      {:pool, door} ->
+        # BEGIN goes with the first question, so the time here is the wait for a connection.
+        with {:ok, cell} <- Traced.around(db.trace, :begin, %Statement{}, :whole, fn ->
+               Pool.begun(door, db.wait_ms, begin)
+             end) do
+          {:ok, %Zypg{db | place: {:held, cell}, ticket: 1}}
+        end
+
+      {:held, _} ->
+        {:error, {:parameter, "this transaction is open already"}}
+    end
+  end
+
+  fn written(isolation: Zypg.Isolation?) :: String do
+    case isolation do
+      nil -> ""
+      :read_committed -> " isolation level read committed"
+      :repeatable_read -> " isolation level repeatable read"
+      :serializable -> " isolation level serializable"
+    end
+  end
+
+  pub fn commit(tx: Zypg) :: :ok | {:error, Zypg.Failure} do
+    cond do
+      tx.ticket == 0 ->
+        {:error, none()}
+
+      tx.level == 0 ->
+        with {:ok, _} <- Zypg.reached(tx, :commit, %Statement{}, tx.answer_ms) do
+          :ok
+        end
+
+      true ->
+        case inside(tx, "release savepoint zypg_#{tx.level}") do
+          {:ok, _} -> :ok
+          {:error, why} -> {:error, broken_by(inside(tx, "rollback to savepoint zypg_#{tx.level}"), why)}
+        end
+    end
+  end
+
+  # Rolls back to the savepoint, which repairs the outer transaction and tells what broke the nested one.
+  fn broken_by(undone: Result(Answer, Zypg.Failure), refused: Zypg.Failure) :: Zypg.Failure do
+    case undone do
+      {:ok, %Answer{broken: [first | _]}} -> first
+      _ -> refused
+    end
+  end
+
+  pub fn rollback(tx: Zypg) :: Result(Answer, Zypg.Failure) do
+    cond do
+      tx.ticket == 0 ->
+        {:error, none()}
+
+      tx.level == 0 ->
+        Zypg.reached(tx, :rollback, %Statement{}, tx.answer_ms)
+
+      true ->
+        with {:ok, _} <- inside(tx, "rollback to savepoint zypg_#{tx.level}") do
+          inside(tx, "release savepoint zypg_#{tx.level}")
+        end
+    end
+  end
+
+  fn none() :: Zypg.Failure, do: {:parameter, "this is a connection, and not a transaction"}
+
+  fn inside(tx: Zypg, sql: String) :: Result(Answer, Zypg.Failure) do
+    Zypg.reached(tx, :question, %Statement{sql: sql}, tx.answer_ms)
+  end
+end

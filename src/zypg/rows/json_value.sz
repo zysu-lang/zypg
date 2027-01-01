@@ -1,0 +1,28 @@
+from zypg import { Zypg }
+from std.text import { Json }
+from std.codec import { Decode, Decoder, DecodeError, Encode }
+
+# In a row, the text of a json column is read as a `t`. Anywhere else it is only its value.
+impl Decode, for: Zypg.Json(t) when t: Decode do
+  pub fn decode(inout d) do
+    if (Decoder.kind(d) == :string), do: from_text(&d), else: as_it_is(&d)
+  end
+
+  fn from_text(inout d: dec) :: Result(Zypg.Json(t), DecodeError) when dec: Decoder, t: Decode do
+    with {:ok, text} <- Decoder.string(&d), {:ok, value} <- Json.decode(t, text) do
+      {:ok, %Zypg.Json{value: value}}
+    end
+  end
+
+  fn as_it_is(inout d: dec) :: Result(Zypg.Json(t), DecodeError) when dec: Decoder, t: Decode do
+    let got: Result(t, DecodeError) = Decode.decode(&d)
+
+    with {:ok, value} <- got do
+      {:ok, %Zypg.Json{value: value}}
+    end
+  end
+end
+
+impl Encode, for: Zypg.Json(t) when t: Encode do
+  pub fn encode(json, inout e), do: Encode.encode(json.value, &e)
+end

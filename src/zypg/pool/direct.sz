@@ -1,0 +1,214 @@
+from zypg import { Zypg }
+from zypg.rows import { Answer }
+from zypg.messages import { Messages }
+from zypg.queries import { Request, Statement }
+from zypg.connection import { Cancel, Connection, Exchange, Line, Work }
+
+# Runs a question in the process that asks, with a connection that the pool lent. If the
+# caller dies, the connection is lost.
+mod Direct do
+  # {:halting, ...} means that the server must be asked to stop, by `halted`. After {:broken, ...}
+  # nobody may use the connection.
+  pub type Done =
+    | {:answered, Connection.Reached, Exchange.Left}
+    | {:part, Work, Answer}
+    | {:halting, Work, Work.Why}
+    | {:broken, Zypg.Failure}
+
+  type Stopped = :ready | :part | {:halt, Work.Why} | {:lost, Zypg.Failure}
+
+  fn little() :: Int, do: 512
+
+  # A connection that was idle may have got a notice. An error, or the end of the socket, means that the server is gone.
+  pub fn rested?(inout c: Connection) :: Bool do
+    case Line.received_within(Line.socket_of(c.line), little(), 0) do
+      {:error, {:network, :timeout}} -> true
+      {:error, _} -> false
+      {:ok, bytes} -> if (Exchange.arrived(&c, bytes) == nil and Exchange.unasked(&c)), do: rested?(&c), else: false
+    end
+  end
+
+  pub fn asked(inout c: Connection, sink q: Request) :: Done do
+    var w = Work.of(q, :nobody)
+    let next = Exchange.asked(&c, &w)
+    let stopped = stepped(&c, &w, next)
+
+    done(&c, w, stopped)
+  end
+
+  # A transaction that asked nothing was never sent to the server.
+  pub fn ended(inout c: Connection, sink q: Request) :: Done do
+    if (c.owner == nil or not c.owner.begun) do
+      {:answered, {:ok, Answer.new()}, :freed}
+    else
+      let sql = if (q.kind == :commit), do: "commit", else: "rollback"
+
+      commanded(&c, q, sql)
+    end
+  end
+
+  pub fn undone?(inout c: Connection) :: Bool do
+    case commanded(&c, Request.made(:rollback, 0, %Statement{}, self(), Work.stop_ms()), "rollback") do
+      {:answered, _, _} -> c.state == Answer.outside()
+      _ -> false
+    end
+  end
+
+  fn commanded(inout c: Connection, sink q: Request, sql: String) :: Done do
+    var w = Work.of(q, :nobody)
+    let stopped = sent(&c, &w, Messages.command(sql))
+
+    done(&c, w, stopped)
+  end
+
+  pub fn more(inout c: Connection, sink w: Work, within_ms: Int) :: Done do
+    var mine = w
+
+    mine.due = if (within_ms <= 0), do: 0, else: Request.now_ms() + within_ms
+    mine.held = false
+    let stopped = heard(&c, &mine)
+
+    done(&c, mine, stopped)
+  end
+
+  fn done(inout c: Connection, sink w: Work, sink stopped: Stopped) :: Done do
+    var mine = w
+
+    case stopped do
+      :ready ->
+        if (mine.request.kind == :question) do
+          let left = Exchange.settled(&c, &mine)
+
+          {:answered, Work.reached(mine), left}
+        else
+          {:answered, Exchange.ended(c, &mine), :freed}
+        end
+
+      :part ->
+        let part = Work.part(&mine)
+
+        {:part, mine, part}
+
+      {:halt, why} ->
+        {:halting, mine, why}
+
+      # An error that the server sent before it closed says more than the socket.
+      {:lost, why} ->
+        {:broken, Work.unanswered(mine, if (mine.fault == nil), do: why, else: mine.fault)}
+    end
+  end
+
+  fn stepped(inout c: Connection, inout w: Work, sink next: Exchange.Next) :: Stopped do
+    case next do
+      {:send, out} -> sent(&c, &w, out)
+
+      :hear -> heard(&c, &w)
+
+      :give -> :part
+
+      {:stop, why} -> {:halt, why}
+
+      # The request to stop has already ended here, so there is nothing to wait for.
+      :rest -> stepped(&c, &w, Exchange.finished(&c, &w))
+
+      :over -> :ready
+
+      {:broken, why} -> {:lost, why}
+    end
+  end
+
+  fn sent(inout c: Connection, inout w: Work, sink out: String) :: Stopped do
+    case Line.write(c.line, out) do
+      {:ok, _} -> heard(&c, &w)
+      {:error, why} -> {:lost, why}
+    end
+  end
+
+  # A server that sends rows is never quiet, so the time to ask it again to stop is checked on each turn.
+  fn heard(inout c: Connection, inout w: Work) :: Stopped do
+    if (w.stop != nil and Work.again?(w.stop, Request.now_ms())) do
+      if (Cancel.sent(c.cancel)) do
+        w.stop = Work.heard_nothing(w.stop)
+        listened(&c, &w)
+      else
+        {:lost, Work.stopped(w.stop.why)}
+      end
+    else
+      listened(&c, &w)
+    end
+  end
+
+  fn listened(inout c: Connection, inout w: Work) :: Stopped do
+    let pouring = w.lines != []
+    let room = Line.room(c.much)
+
+    case Line.received_within(Line.socket_of(c.line), room, if (pouring), do: 0, else: wait_ms(&w)) do
+      {:ok, bytes} ->
+        c.much = Binary.size(bytes) == room
+        case Exchange.arrived(&c, bytes) do
+          nil -> stepped(&c, &w, Exchange.heard(&c, &w))
+          why -> {:lost, why}
+        end
+
+      {:error, {:network, :timeout}} ->
+        late(&c, &w, pouring)
+
+      {:error, why} ->
+        {:lost, why}
+    end
+  end
+
+  # Negative without a limit.
+  fn wait_ms(inout w: Work) :: Int do
+    let due = if (w.stop == nil), do: w.due, else: Work.stop_at(w.stop, w.stop.due)
+    let within = w.within
+
+    cond do
+      due == 0 ->
+        -1
+
+      within > 0 and w.stop == nil ->
+        w.within = 0
+        within
+
+      true ->
+        Int.max(1, due - Request.now_ms())
+    end
+  end
+
+  fn late(inout c: Connection, inout w: Work, pouring: Bool) :: Stopped do
+    let now = Request.now_ms()
+
+    cond do
+      w.stop != nil and w.stop.due <= now ->
+        {:lost, :timeout}
+
+      w.stop == nil and w.due != 0 and w.due <= now ->
+        {:halt, :late}
+
+      pouring ->
+        w.within = 0
+        stepped(&c, &w, Exchange.poured(&w))
+
+      true ->
+        heard(&c, &w)
+    end
+  end
+
+  # Asks the server to stop, by another connection, and reads again only when that request has ended, so that it cannot
+  # hit the next question. If it may still be on its way, this connection ends.
+  pub fn halted(inout c: Connection, sink w: Work, why: Work.Why) :: Done do
+    let due = Request.now_ms() + Work.stop_ms()
+    var mine = w
+
+    if (Cancel.sent(c.cancel)) do
+      let stop = Work.heard_nothing(%Work.Stop{why: why, canceller: self(), due: due})
+      let next = Exchange.stopped(&mine, stop)
+      let stopped = stepped(&c, &mine, next)
+
+      done(&c, mine, stopped)
+    else
+      {:broken, Work.unanswered(mine, Work.stopped(why))}
+    end
+  end
+end

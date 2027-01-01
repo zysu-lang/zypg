@@ -1,0 +1,88 @@
+from zypg import { Zypg }
+from std.codec import { Decode }
+from zypg.messages import { Fault }
+from zypg.pool import { Transaction }
+from zypg.queries import { Request, Statement }
+
+# A portal lives only as long as a transaction, so outside of one the question gets its own.
+mod Fold do
+  pub struct Plan do
+    statement: Statement
+    rows: Int
+    within_ms: Int
+  end
+
+  pub fn run(db: Zypg, type t, plan: Plan, start: a, work: (t, a) -> a) :: Result(a, Zypg.Failure) when t: Decode do
+    if (db.ticket == 0) do
+      alone(db, t, plan, start, work, true)
+    else
+      with {:ok, first} <- part(db, plan, {:first, plan.rows}) do
+        let made = folded(db, t, plan, first, first.columns, copy start, work)
+        let _ = part(db, plan, {:over, first.portal})
+
+        made
+      end
+    end
+  end
+
+  # If the statement is no longer valid it is asked once more: the first part failed, so nothing was done.
+  fn alone(
+    db: Zypg,
+    type t,
+    plan: Plan,
+    start: a,
+    work: (t, a) -> a,
+    again: Bool
+  ) :: Result(a, Zypg.Failure) when t: Decode do
+    with {:ok, tx} <- Transaction.begin(db, nil) do
+      case part(tx, plan, {:first, plan.rows}) do
+        {:error, why} ->
+          let _ = Transaction.rollback(tx)
+
+          if (again and Fault.outdated?(why)), do: alone(db, t, plan, start, work, false), else: {:error, why}
+
+        {:ok, first} ->
+          ended(tx, folded(tx, t, plan, first, first.columns, copy start, work))
+      end
+    end
+  end
+
+  fn ended(tx: Zypg, made: Result(a, Zypg.Failure)) :: Result(a, Zypg.Failure) do
+    case made do
+      {:ok, value} ->
+        case Transaction.commit(tx) do
+          :ok -> {:ok, value}
+          {:error, why} -> {:error, why}
+        end
+
+      {:error, why} ->
+        let _ = Transaction.rollback(tx)
+
+        {:error, why}
+    end
+  end
+
+  fn folded(
+    db: Zypg,
+    type t,
+    plan: Plan,
+    answer: Answer,
+    columns: Array(Column),
+    sink start: a,
+    work: (t, a) -> a
+  ) :: Result(a, Zypg.Failure) when t: Decode do
+    with {:ok, made} <- Rows.fold(t, columns, answer.rows, start, work) do
+      if (answer.more) do
+        with {:ok, next} <- part(db, plan, {:next, answer.portal, plan.rows}) do
+          folded(db, t, plan, next, columns, made, work)
+        end
+      else
+        {:ok, made}
+      end
+    end
+  end
+
+  fn part(db: Zypg, plan: Plan, part: Request.Part) :: Result(Answer, Zypg.Failure) do
+    Zypg.reached(db, :question, plan.statement, plan.within_ms, part: part)
+  end
+end

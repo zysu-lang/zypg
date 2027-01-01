@@ -1,0 +1,50 @@
+from zypg import { Zypg }
+from std.os import { Clock }
+from zypg.messages import { Cursor }
+from zypg.queries import { Statement }
+
+mod Ear do
+  pub struct
+    id: Int,
+    channel: String,
+    who: AnyPid,
+    tell: (Zypg.Heard) -> :ok
+
+  pub fn of(channel: String, to: Pid(m), message: (Zypg.Heard) -> m) :: Ear do
+    %Ear{id: Clock.monotonic_ns(), channel: channel, who: to, tell: fn heard -> told(to, message(heard)) end}
+  end
+
+  fn told(to: Pid(m), sink message: m) :: :ok do
+    send to, message
+    :ok
+  end
+
+  pub fn passed(ears: [Ear], body: Binary) :: :ok do
+    var c = %Cursor{bytes: body, at: 4}
+    let channel = Cursor.text(&c)
+    let text = Cursor.text(&c)
+
+    List.each(List.filter(ears, fn ear -> ear.channel == channel end), fn ear ->
+      tell(ear, {:notification, channel, text})
+    end)
+  end
+
+  pub fn lost(ears: [Ear]) :: :ok, do: List.each(ears, fn ear -> tell(ear, :lost) end)
+
+  fn tell(ear: Ear, heard: Zypg.Heard) :: :ok do
+    let tell = ear.tell
+
+    tell(heard)
+  end
+
+  # LISTEN silently cuts a long name, and then nothing would ever be heard.
+  pub fn listening(channel: String) :: Result(Statement, Zypg.Failure) do
+    let size = String.byte_size(channel)
+
+    if (size == 0 or size > 63 or String.contains?(channel, "\0")) do
+      {:error, {:parameter, "the name of a channel has from 1 to 63 bytes, and none is zero"}}
+    else
+      {:ok, %Statement{sql: "listen " <> Statement.quoted(channel)}}
+    end
+  end
+end

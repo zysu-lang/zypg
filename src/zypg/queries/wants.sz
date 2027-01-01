@@ -1,0 +1,141 @@
+from zypg import { Zypg }
+from std.codec import { Codec }
+from zypg.rows import { Column }
+from std.compile.annotations import { TypeName, TypeShape }
+from std.compile.annotations.TypeShape import { VariantShape }
+
+# What a type needs from the server, known without a value. A type with a custom codec is :unknown, and is not checked.
+mod Wants do
+  pub type Wants =
+    | :int
+    | :big
+    | :float
+    | :bool
+    | :bytes
+    | :text
+    | :word
+    | :json
+    | {:scalar, String}
+    | {:list, Wants}
+    | :nothing
+    | :unknown
+
+  pub type Shape = TypeShape(Codec.NoNote, Zypg.Query, Codec.NoNote, Zypg.Column, Codec.NoNote)
+
+  pub fn of(holds: TypeName, shapes: [Shape]) :: Wants do
+    case holds do
+      {:optional, inner} -> of(inner, shapes)
+      {:list, item} -> {:list, of(item, shapes)}
+      {:simple, name} -> simple(name)
+      {:named, full} -> named(full, shapes)
+      {:choice, words} -> if (List.all?(words, fn one -> bare?(one) end)), do: :word, else: :nothing
+      {:tuple, _} -> :nothing
+      {:map, _} -> :nothing
+      {:other, _} -> :unknown
+    end
+  end
+
+  fn bare?(word: {String, [TypeName]}) :: Bool do
+    let {_, held} = word
+
+    held == []
+  end
+
+  fn simple(name: String) :: Wants do
+    case name do
+      "UInt64" -> :big
+      "Float" -> :float
+      "Bool" -> :bool
+      "String" -> :text
+      "Binary" -> :bytes
+      _ -> :int
+    end
+  end
+
+  fn named(full: String, shapes: [Shape]) :: Wants do
+    case full do
+      "std.time.Date" -> {:scalar, "date"}
+      "std.time.Time" -> {:scalar, "time"}
+      "std.time.Timestamp" -> {:scalar, "timestamp"}
+      "std.time.Timestamptz" -> {:scalar, "timestamptz"}
+      "std.time.Interval" -> {:scalar, "interval"}
+      "std.text.Uuid" -> {:scalar, "uuid"}
+      "std.numbers.Decimal" -> {:scalar, "numeric"}
+      "zypg.Zypg.Json(" <> _ -> :json
+      _ -> shaped(full, shapes)
+    end
+  end
+
+  fn shaped(full: String, shapes: [Shape]) :: Wants do
+    case shapes do
+      [] -> :unknown
+
+      [{:struct, info, _, _, _} | _] when info.full == full -> if (info.derives == []), do: :unknown, else: :nothing
+
+      [{:union, info, _, _, words} | _] when info.full == full ->
+        if (info.derives == []), do: :unknown, else: worded(words)
+
+      [_ | rest] -> shaped(full, rest)
+    end
+  end
+
+  fn worded(words: [VariantShape(Codec.NoNote, Zypg.Query, Codec.NoNote, Zypg.Column, Codec.NoNote)]) :: Wants do
+    let all = List.all?(words, fn one ->
+      case one do
+        {:variant, info, _, _} -> info.payloads == []
+      end
+    end)
+
+    if (all), do: :word, else: :nothing
+  end
+
+  pub fn sample(wants: Wants) :: Statement.Value? do
+    case wants do
+      :int -> {:int, 0}
+      :big -> {:text, ""}
+      :float -> {:float, 0.0}
+      :bool -> {:bool, true}
+      :bytes -> {:bytes, Binary.new(0)}
+      :text -> {:text, ""}
+      :word -> {:text, ""}
+      {:scalar, name} -> scalar(name)
+      {:list, item} -> listed(sample(item))
+      _ -> nil
+    end
+  end
+
+  fn listed(item: Statement.Value?) :: Statement.Value?, do: if (item == nil), do: nil, else: {:list, [item]}
+
+  fn scalar(name: String) :: Statement.Value do
+    case name do
+      "date" -> {:date, ""}
+      "time" -> {:time, ""}
+      "timestamp" -> {:timestamp, ""}
+      "timestamptz" -> {:timestamptz, ""}
+      "interval" -> {:interval, ""}
+      "uuid" -> {:uuid, ""}
+      _ -> {:decimal, ""}
+    end
+  end
+
+  # Must agree with RowDecoder. Texts are accepted here, and so are unknown types, which come as text.
+  pub fn reads?(wants: Wants, kind: Int) :: Bool do
+    let texts = kind == 25 or kind == 1043 or kind == 1042 or kind == 19
+    let strange = String.starts_with?(Column.title(kind), "the type")
+
+    case wants do
+      :int -> Column.whole?(kind)
+      :big -> Column.whole?(kind)
+      :float -> kind == 700 or kind == 701
+      :bool -> kind == 16
+      :bytes -> kind == 17
+      :text -> not Column.plain?(kind)
+      :word -> texts or strange
+      :json -> texts or Column.json?(kind)
+      {:scalar, name} -> texts or strange or Column.title(kind) == name
+      {:list, item} -> if (Column.element(kind) == -1), do: strange, else: reads?(item, Column.element(kind))
+      :nothing -> false
+      :unknown -> true
+    end
+  end
+end

@@ -1,0 +1,18 @@
+# Big-endian numbers, read in place. The caller must know that the bytes are there.
+mod Octets do
+  pub fn byte(bytes: Binary, at: Int) :: Int, do: UInt8.to_int(Binary.at(bytes, at))
+
+  pub fn int16(bytes: Binary, at: Int) :: Int do
+    let whole = plain16(bytes, at)
+
+    if (whole > 32767), do: whole - 65536, else: whole
+  end
+
+  pub fn int32(bytes: Binary, at: Int) :: Int, do: int16(bytes, at) * 65536 + plain16(bytes, at + 2)
+
+  pub fn int64(bytes: Binary, at: Int) :: Int do
+    (int32(bytes, at) <<< 32) ||| (int32(bytes, at + 4) &&& 4294967295)
+  end
+
+  fn plain16(bytes: Binary, at: Int) :: Int, do: byte(bytes, at) * 256 + byte(bytes, at + 1)
+end

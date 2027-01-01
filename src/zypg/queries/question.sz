@@ -1,0 +1,142 @@
+# Finds the names in `where age >= :age`, outside of texts, quoted names, comments and $$text$$. `::` is a cast. The
+# compiler runs this too, to compare the names with the fields.
+mod Question do
+  pub type Part = {:text, String} | {:name, String}
+
+  pub compile fn parts(sql: String) :: [Part], do: read(sql, 0, 0, [])
+
+  pub compile fn names(sql: String) :: [String] do
+    List.flat_map(parts(sql), fn part -> name_of(part) end)
+  end
+
+  compile fn name_of(part: Part) :: [String] do
+    case part do
+      {:name, name} -> [name]
+      {:text, _} -> []
+    end
+  end
+
+  pub fn numbered(sql: String, names: [String]) :: String do
+    String.concat(List.map(parts(sql), fn part -> placed(part, names) end))
+  end
+
+  fn placed(part: Part, names: [String]) :: String do
+    case part do
+      {:text, text} ->
+        text
+
+      {:name, name} ->
+        case List.index_of(names, name) do
+          nil -> ":" <> name
+          place -> "$#{place + 1}"
+        end
+    end
+  end
+
+  compile fn read(sql: String, start: Int, at: Int, sink found: [Part]) :: [Part] do
+    let next = after_piece(sql, at)
+
+    cond do
+      at >= String.byte_size(sql) ->
+        List.reverse([{:text, between(sql, start, at)} | found])
+
+      name_at?(sql, at) ->
+        let stop = word_end(sql, at + 1)
+        let name = {:name, between(sql, at + 1, stop)}
+
+        read(sql, stop, stop, [name, {:text, between(sql, start, at)} | found])
+
+      true ->
+        read(sql, start, next, found)
+    end
+  end
+
+  compile fn between(sql: String, from_at: Int, to_at: Int) :: String, do: String.slice(sql, from_at, to_at - from_at)
+
+  compile fn name_at?(sql: String, at: Int) :: Bool do
+    byte(sql, at) == 58 and starts_word?(byte(sql, at + 1)) and (at == 0 or byte(sql, at - 1) != 58)
+  end
+
+  compile fn after_piece(sql: String, at: Int) :: Int do
+    let one = byte(sql, at)
+    let two = byte(sql, at + 1)
+
+    cond do
+      one == 39 -> quoted_end(sql, at + 1, 39, escapes?(sql, at))
+      one == 34 -> quoted_end(sql, at + 1, 34, false)
+      one == 45 and two == 45 -> line_end(sql, at)
+      one == 47 and two == 42 -> comment_end(sql, at + 2, 1)
+      one == 36 and not word?(byte(sql, at - 1)) -> dollar_end(sql, at)
+      true -> at + 1
+    end
+  end
+
+  # Only in E'...' does a backslash escape the next byte.
+  compile fn escapes?(sql: String, at: Int) :: Bool do
+    let before = byte(sql, at - 1)
+
+    (before == 69 or before == 101) and not word?(byte(sql, at - 2))
+  end
+
+  # A doubled quote ends a text and starts another, with the same result.
+  compile fn quoted_end(sql: String, at: Int, quote: Int, escapes: Bool) :: Int do
+    let found = byte(sql, at)
+
+    cond do
+      at >= String.byte_size(sql) -> at
+      found == quote -> at + 1
+      escapes and found == 92 -> quoted_end(sql, at + 2, quote, escapes)
+      true -> quoted_end(sql, at + 1, quote, escapes)
+    end
+  end
+
+  compile fn line_end(sql: String, at: Int) :: Int do
+    if (at >= String.byte_size(sql) or byte(sql, at) == 10), do: at, else: line_end(sql, at + 1)
+  end
+
+  # Comments of PostgreSQL can be nested.
+  compile fn comment_end(sql: String, at: Int, depth: Int) :: Int do
+    let one = byte(sql, at)
+    let two = byte(sql, at + 1)
+
+    cond do
+      depth == 0 or at >= String.byte_size(sql) -> at
+      one == 42 and two == 47 -> comment_end(sql, at + 2, depth - 1)
+      one == 47 and two == 42 -> comment_end(sql, at + 2, depth + 1)
+      true -> comment_end(sql, at + 1, depth)
+    end
+  end
+
+  # $$text$$ and $tag$text$tag$. In $1 it is only a dollar.
+  compile fn dollar_end(sql: String, at: Int) :: Int do
+    let stop = if (starts_word?(byte(sql, at + 1))), do: word_end(sql, at + 1), else: at + 1
+
+    if (byte(sql, stop) == 36) do
+      closed_from(sql, stop + 1, between(sql, at, stop + 1))
+    else
+      at + 1
+    end
+  end
+
+  compile fn closed_from(sql: String, at: Int, mark: String) :: Int do
+    let size = String.byte_size(mark)
+
+    cond do
+      at + size > String.byte_size(sql) -> String.byte_size(sql)
+      byte(sql, at) == 36 and String.slice(sql, at, size) == mark -> at + size
+      true -> closed_from(sql, at + 1, mark)
+    end
+  end
+
+  compile fn word_end(sql: String, at: Int) :: Int, do: if (word?(byte(sql, at))), do: word_end(sql, at + 1), else: at
+
+  compile fn starts_word?(byte: Int) :: Bool do
+    (byte >= 97 and byte <= 122) or (byte >= 65 and byte <= 90) or byte == 95
+  end
+
+  compile fn word?(byte: Int) :: Bool, do: starts_word?(byte) or (byte >= 48 and byte <= 57)
+
+  compile fn byte(sql: String, at: Int) :: Int do
+    if (at < 0 or at >= String.byte_size(sql)), do: 0, else: String.byte_at(sql, at)
+  end
+end

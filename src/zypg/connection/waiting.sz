@@ -1,0 +1,86 @@
+from zypg import { Zypg }
+from zypg.queries import { Request }
+
+mod Waiting do
+  pub type Asked = {Request, Reply(Connection.Reached)}
+
+  pub fn in_time(sink all: [Asked], now: Int) :: [Asked], do: timed(all, now, [])
+
+  fn timed(sink all: [Asked], now: Int, sink kept: [Asked]) :: [Asked] do
+    case all do
+      [] ->
+        List.reverse_onto(kept, [])
+
+      [{q, r} | rest] ->
+        if (Request.late?(q, now)) do
+          reply r, {:error, :timeout}
+          timed(rest, now, kept)
+        else
+          timed(rest, now, [{q, r} | kept])
+        end
+    end
+  end
+
+  # `ticket` is the transaction that holds the connection, or 0.
+  pub fn next(sink all: [Asked], ticket: Int, sink before: [Asked]) :: {Asked?, [Asked]} do
+    case all do
+      [] ->
+        {nil, List.reverse_onto(before, [])}
+
+      [{q, r} | rest] ->
+        if (q.ticket == ticket) do
+          {{q, r}, List.reverse_onto(before, rest)}
+        else
+          next(rest, ticket, [{q, r} | before])
+        end
+    end
+  end
+
+  pub fn after_end(sink all: [Asked], ticket: Int, sink kept: [Asked]) :: [Asked] do
+    case all do
+      [] ->
+        List.reverse_onto(kept, [])
+
+      [{q, r} | rest] ->
+        if (q.ticket == ticket) do
+          reply r, {:error, :transaction_ended}
+          after_end(rest, ticket, kept)
+        else
+          after_end(rest, ticket, [{q, r} | kept])
+        end
+    end
+  end
+
+  pub fn without(sink all: [Asked], who: AnyPid, sink kept: [Asked]) :: [Asked] do
+    case all do
+      [] -> List.reverse_onto(kept, [])
+      [{q, r} | rest] -> if (q.who == who), do: without(rest, who, kept), else: without(rest, who, [{q, r} | kept])
+    end
+  end
+
+  pub fn asked_by?(all: [Asked], who: AnyPid) :: Bool do
+    case all do
+      [] -> false
+      [{q, _} | rest] -> q.who == who or asked_by?(rest, who)
+    end
+  end
+
+  pub fn refused(sink all: [Asked], why: Zypg.Failure) :: :ok do
+    case all do
+      [] ->
+        :ok
+
+      [{_, r} | rest] ->
+        reply r, {:error, why}
+        refused(rest, why)
+    end
+  end
+
+  # 0 when none has a limit.
+  pub fn first_due(all: [Asked], sooner: Int) :: Int do
+    case all do
+      [] -> sooner
+      [{q, _} | rest] -> first_due(rest, Request.sooner(q.due, sooner))
+    end
+  end
+end

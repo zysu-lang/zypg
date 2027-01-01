@@ -1,0 +1,66 @@
+from zypg.messages import { Cursor }
+from std.crypto import { Sha256, Sha384, Sha512 }
+
+# The channel binding tls-server-end-point (RFC 5929, section 4.1): the hash of the server certificate, by the hash of
+# its signature, or SHA-256 in place of MD5 and SHA-1.
+mod CertificateHash do
+  # nil for Ed25519, which names no hash, and for RSA-PSS, which keeps it elsewhere.
+  pub fn of(certificate: Binary) :: Binary? do
+    case signature(certificate) do
+      # In DER: RSA with MD5, SHA-1, SHA-256, SHA-384 and SHA-512.
+      [42, 134, 72, 134, 247, 13, 1, 1, 4] -> Sha256.digest(certificate)
+
+      [42, 134, 72, 134, 247, 13, 1, 1, 5] -> Sha256.digest(certificate)
+
+      [42, 134, 72, 134, 247, 13, 1, 1, 11] -> Sha256.digest(certificate)
+
+      [42, 134, 72, 134, 247, 13, 1, 1, 12] -> Sha384.digest(certificate)
+
+      [42, 134, 72, 134, 247, 13, 1, 1, 13] -> Sha512.digest(certificate)
+
+      # ECDSA with SHA-1, SHA-256, SHA-384 and SHA-512.
+      [42, 134, 72, 206, 61, 4, 1] -> Sha256.digest(certificate)
+
+      [42, 134, 72, 206, 61, 4, 3, 2] -> Sha256.digest(certificate)
+
+      [42, 134, 72, 206, 61, 4, 3, 3] -> Sha384.digest(certificate)
+
+      [42, 134, 72, 206, 61, 4, 3, 4] -> Sha512.digest(certificate)
+
+      _ -> nil
+    end
+  end
+
+  fn signature(certificate: Binary) :: [Int] do
+    var c = Cursor.over(certificate)
+    let _ = opened(&c, 48)
+    let _ = Cursor.bytes(&c, opened(&c, 48))
+    let _ = opened(&c, 48)
+    let name = Cursor.bytes(&c, opened(&c, 6))
+
+    if (c.broken) do
+      []
+    else
+      List.map(List.range(0, Binary.size(name)), fn at -> UInt8.to_int(Binary.at(name, at)) end)
+    end
+  end
+
+  fn opened(inout c: Cursor, kind: Int) :: Int do
+    let found = Cursor.byte(&c)
+    let first = Cursor.byte(&c)
+    let size = if (first < 128), do: first, else: long(&c, first - 128, 0)
+
+    if (found != kind) do
+      c.broken = true
+    end
+    size
+  end
+
+  fn long(inout c: Cursor, left: Int, size: Int) :: Int do
+    cond do
+      left <= 0 -> size
+      left > 4 -> -1
+      true -> long(&c, left - 1, size * 256 + Cursor.byte(&c))
+    end
+  end
+end

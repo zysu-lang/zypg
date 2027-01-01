@@ -1,0 +1,108 @@
+from zypg import { Zypg }
+from std.net.tls import { Tls }
+from std.net import { NetError }
+from std.codec import { DecodeError }
+
+mod Fault do
+  # An ErrorResponse: a letter and a text for each field, and a zero at the end.
+  pub fn of(body: Binary) :: Zypg.Failure do
+    var c = Cursor.over(body)
+    let found = fields(&c, Map.new())
+
+    if (c.broken), do: {:protocol, "an error of the server that ends too soon"}, else: named(found)
+  end
+
+  fn fields(inout c: Cursor, sink found: %{String => String}) :: %{String => String} do
+    let letter = Cursor.byte(&c)
+
+    if (letter == 0) do
+      found
+    else
+      let value = Cursor.text(&c)
+
+      fields(&c, Map.put(found, String.from_byte(letter), value))
+    end
+  end
+
+  fn named(found: %{String => String}) :: Zypg.Failure do
+    let constraint = Map.get_or(found, "n", "")
+
+    case Map.get_or(found, "C", "") do
+      "23505" -> {:unique_violation, constraint}
+      "23503" -> {:foreign_key_violation, constraint}
+      "23514" -> {:check_violation, constraint}
+      "23P01" -> {:exclusion_violation, constraint}
+      "23502" -> {:not_null_violation, Map.get_or(found, "c", "")}
+      "40001" -> :serialization_failure
+      "40P01" -> :deadlock_detected
+      code -> {:server, server_error(code, found)}
+    end
+  end
+
+  fn server_error(code: String, found: %{String => String}) :: Zypg.ServerError do
+    %Zypg.ServerError{
+      code: code,
+      message: Map.get_or(found, "M", ""),
+      detail: Map.get(found, "D"),
+      hint: Map.get(found, "H"),
+      position: whole(Map.get(found, "P"))
+    }
+  end
+
+  fn whole(text: String?) :: Int?, do: if (text == nil), do: nil, else: String.to_int(text)
+
+  # The table changed (0A000), or the server lost the statement (26000).
+  pub fn outdated?(why: Zypg.Failure) :: Bool do
+    case why do
+      {:server, error} -> error.code == "0A000" or error.code == "26000"
+      _ -> false
+    end
+  end
+
+  # Leaves out the detail, which may hold the data of a row.
+  pub fn show(why: Zypg.Failure) :: String do
+    case why do
+      {:unique_violation, name} -> "the value already exists (#{name})"
+      {:foreign_key_violation, name} -> "the row points to one that does not exist, or one points to it (#{name})"
+      {:check_violation, name} -> "the value is refused by a check (#{name})"
+      {:exclusion_violation, name} -> "the value conflicts with another row (#{name})"
+      {:not_null_violation, column} -> "#{column} cannot be NULL"
+      :serialization_failure -> "another transaction changed the same rows"
+      :deadlock_detected -> "two transactions waited for each other"
+      {:server, error} -> "#{error.message} (#{error.code})"
+      {:parameter, told} -> told
+      {:row, error} -> DecodeError.show(error)
+      :no_row -> "no row came"
+      :many_rows -> "more than one row came"
+      :timeout -> "the answer did not come in time, and the server was asked to stop"
+      :answer_too_large -> "the answer has more bytes than answer_bytes allows"
+      :transaction_ended -> "the transaction already ended"
+      :pool_full -> "every connection of the pool was busy for too long"
+      :gone -> "the connection is gone"
+      :maybe_done -> "the connection fell while the transaction was being kept, and nobody knows if it was"
+      {:host, name} -> "no address was found for #{name}"
+      {:hosts, told} -> "no server is good: " <> String.join(told, "; ")
+      :only_reads -> "the server takes only reads"
+      {:network, error} -> "the network failed: #{network(error)}"
+      {:tls, error} -> "TLS failed: #{secured(error)}"
+      {:sign_in, told} -> told
+      {:protocol, told} -> "the server does not speak as PostgreSQL does: " <> told
+    end
+  end
+
+  fn secured(error: Tls.Error) :: String do
+    case error do
+      {:certificate, why} -> "the certificate of the server is refused (#{String.replace("#{why}", "_", " ")})"
+      {:net, why} -> network(why)
+      :no_trust_roots -> "this system has no list of authorities"
+      other -> String.replace("#{other}", "_", " ")
+    end
+  end
+
+  fn network(error: NetError) :: String do
+    case error do
+      {:errno, code} -> "error #{code} of the system"
+      other -> String.replace("#{other}", "_", " ")
+    end
+  end
+end

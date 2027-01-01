@@ -1,0 +1,120 @@
+# Finds the messages in the bytes that arrive, and reads them in place. The parts of a split message are joined once.
+mod Frames do
+  pub type Frame = {String, Binary}
+
+  # `parts` has the pieces of an incomplete message, last first. `start` and `stop` mark the body that `next` found.
+  pub struct
+    limit: Int,
+    bytes: Binary,
+    at: Int = 0,
+    start: Int = 0,
+    stop: Int = 0,
+    parts: [Binary] = [],
+    held: Int = 0,
+    wanted: Int = 5
+
+  pub fn new(limit: Int) :: Frames, do: %Frames{limit: limit, bytes: Binary.new(0)}
+
+  pub fn grown(sink f: Frames, limit: Int) :: Frames, do: %Frames{f | limit: limit}
+
+  pub fn with_more(sink f: Frames, sink bytes: Binary) :: Frames do
+    var mine = f
+
+    arrived(&mine, bytes)
+    mine
+  end
+
+  pub fn arrived(inout f: Frames, sink bytes: Binary) :: :ok do
+    let left = Binary.size(f.bytes) - f.at
+
+    if (f.held == 0 and left == 0) do
+      f.bytes = bytes
+      f.at = 0
+      :ok
+    else
+      if (f.held == 0) do
+        f.parts = [Binary.slice(f.bytes, f.at, left)]
+        f.held = left
+        f.bytes = Binary.new(0)
+        f.at = 0
+      end
+      f.held = f.held + Binary.size(bytes)
+      f.parts = [bytes | f.parts]
+      if (f.held >= f.wanted) do
+        f.bytes = joined(f.parts, f.held)
+        f.parts = []
+        f.held = 0
+      end
+      :ok
+    end
+  end
+
+  # The letter of the next message, 0 when it is incomplete, or -1 when its size, in `stop`, is not valid.
+  pub fn next(inout f: Frames) :: Int do
+    let at = f.at
+    let left = Binary.size(f.bytes) - at
+
+    if (f.held > 0 or left < 5) do
+      f.wanted = if (f.held == 0), do: 5, else: f.wanted
+      0
+    else
+      let size = Octets.int32(f.bytes, at + 1)
+
+      cond do
+        size < 4 or size > f.limit ->
+          f.stop = size
+          -1
+
+        left < size + 1 ->
+          f.wanted = size + 1
+          0
+
+        true ->
+          f.start = at + 5
+          f.stop = at + size + 1
+          f.at = f.stop
+          Octets.byte(f.bytes, at)
+      end
+    end
+  end
+
+  pub fn beyond(bytes: Binary, at: Int) :: Int, do: at + 1 + Octets.int32(bytes, at + 1)
+
+  pub fn empty?(f: Frames) :: Bool, do: f.held == 0 and f.at == Binary.size(f.bytes)
+
+  pub fn refused(f: Frames) :: String, do: "a message of #{f.stop} bytes"
+
+  pub fn body(f: Frames) :: Binary, do: Binary.slice(f.bytes, f.start, f.stop - f.start)
+
+  pub fn added(inout f: Frames, sink bytes: Binary) :: Result([Frame], String) do
+    arrived(&f, bytes)
+    all(&f, [])
+  end
+
+  fn all(inout f: Frames, sink found: [Frame]) :: Result([Frame], String) do
+    case next(&f) do
+      0 -> {:ok, List.reverse(found)}
+      -1 -> {:error, refused(f)}
+      letter -> all(&f, [{String.from_byte(letter), body(f)} | found])
+    end
+  end
+
+  pub fn joined(parts: [Binary], size: Int) :: Binary do
+    case parts do
+      [one] -> one
+      _ -> placed(parts, size, Binary.new(size))
+    end
+  end
+
+  fn placed(parts: [Binary], size: Int, sink whole: Binary) :: Binary do
+    case parts do
+      [] ->
+        whole
+
+      [last | before] ->
+        let at = size - Binary.size(last)
+
+        placed(before, at, Binary.put_from(whole, at, source: last))
+    end
+  end
+end

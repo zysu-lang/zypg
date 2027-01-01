@@ -1,0 +1,547 @@
+from zypg import { Zypg }
+from zypg.rows import { Answer, Column }
+from zypg.messages import { Fault, Frames, Messages, Octets }
+from zypg.queries import { Parameter, Prepared, Request, Statement }
+
+# Many questions in one trip. New texts are described first, in a trip of their own. Together they share one Sync at the
+# end, so outside a transaction the server makes one of them all. Apart, each has its own.
+#
+# If both sides only write, both block. So at most `window` bytes, or one question, go without an answer.
+mod Batch do
+  pub struct Piece do
+    place: Int
+    text: Int
+    bytes: String
+  end
+
+  # `uses` is the text of each question. `pieces` were not sent yet, and `flying` were. `cut` means that some
+  # were never sent. `answers` has the last one first. `at_end` is an error that came after all the answers.
+  # `again` is true on the second try.
+  pub struct
+    how: Request.Together,
+    texts: Array(Prepared.Kept),
+    uses: [Int] = [],
+    refused: [{Int, Zypg.Failure}] = [],
+    describing: Bool = true,
+    pieces: [Piece] = [],
+    flying: [Piece] = [],
+    opened: Bool = false,
+    begins: Bool = false,
+    closed: Bool = true,
+    waiting: Bool = false,
+    cut: Bool = false,
+    again: Bool = false,
+    answers: [Answer.Placed] = [],
+    at_end: Zypg.Failure? = nil
+
+  fn window() :: Int, do: 65536
+
+  pub fn asked(inout c: Connection, inout w: Work, statements: [Statement], how: Request.Together) :: Exchange.Next do
+    var b = %Batch{how: how, texts: Array.new()}
+    let next = begun(&c, &w, &b, statements)
+
+    w.batch = [b]
+    next
+  end
+
+  fn begun(inout c: Connection, inout w: Work, inout b: Batch, statements: [Statement]) :: Exchange.Next do
+    noted(&c, &b, statements, 1)
+    b.uses = List.reverse(b.uses)
+    put(&b, List.reverse(b.pieces))
+    going_on(&c, &w, &b)
+  end
+
+  fn noted(inout c: Connection, inout b: Batch, statements: [Statement], place: Int) :: :ok do
+    case statements do
+      [] ->
+        :ok
+
+      [first | rest] ->
+        let sql = text(first)
+        let last = case b.uses do
+          [] -> 0
+          [before | _] -> before
+        end
+        let at = Prepared.among(b.texts, sql, first.names, last)
+
+        b.uses = [if (at < 0), do: Array.length(b.texts), else: at | b.uses]
+        if (at < 0), do: met(&c, &b, first, place)
+        noted(&c, &b, rest, place + 1)
+    end
+  end
+
+  fn text(statement: Statement) :: String, do: if (statement.sql == nil), do: "", else: statement.sql
+
+  fn met(inout c: Connection, inout b: Batch, statement: Statement, place: Int) :: :ok do
+    let sql = text(statement)
+    let only_types = b.how == :described
+    let at = if (only_types), do: -1, else: Prepared.place(c.prepared, sql, statement.names)
+    var prepared = c.prepared
+
+    if (at >= 0) do
+      let entry = Array.at(prepared.all, at).entry
+
+      c.prepared = Prepared.turned(prepared, at)
+      b.texts = Array.push(b.texts, %Prepared.Kept{sql: sql, names: statement.names, entry: entry})
+      :ok
+    else
+      let name = if (only_types), do: "", else: Prepared.named(&prepared)
+      let entry = Prepared.unknown(name)
+      let asks = Messages.types_asked("", name, Statement.numbered(statement, sql))
+
+      c.prepared = prepared
+      b.pieces = [%Piece{place: place, text: Array.length(b.texts), bytes: ended(b.how, asks)} | b.pieces]
+      b.texts = Array.push(b.texts, %Prepared.Kept{sql: sql, names: statement.names, entry: entry})
+      :ok
+    end
+  end
+
+  fn ended(how: Request.Together, sink out: String) :: String do
+    if (how == :together), do: out, else: Messages.ready(out)
+  end
+
+  fn put(inout b: Batch, sink pieces: [Piece]) :: :ok do
+    b.closed = b.how != :together or pieces == []
+    b.pieces = pieces
+    :ok
+  end
+
+  fn going_on(inout c: Connection, inout w: Work, inout b: Batch) :: Exchange.Next do
+    cond do
+      b.flying != [] -> if (w.stop == nil and Work.too_large?(w)), do: {:stop, :large}, else: :hear
+      b.pieces != [] -> written(&c, &w, &b)
+      not b.closed -> closed(&b, "")
+      b.waiting -> :hear
+      true -> over(&c, &w, &b)
+    end
+  end
+
+  fn written(inout c: Connection, inout w: Work, inout b: Batch) :: Exchange.Next do
+    let rests = c.owner != nil and not c.owner.begun
+    let start = if (b.opened), do: "", else: Exchange.opening(&c)
+
+    b.begins = b.begins or (rests and c.owner != nil and c.owner.begun)
+    b.opened = true
+    w.ready = false
+    let out = taken(&b, start)
+
+    b.flying = List.reverse(b.flying)
+    cond do
+      b.how != :together -> {:send, out}
+      b.pieces == [] -> closed(&b, out)
+      true -> {:send, Messages.flushed(out)}
+    end
+  end
+
+  fn taken(inout b: Batch, sink out: String) :: String do
+    case b.pieces do
+      [first | rest] when b.flying == [] or String.byte_size(out) + String.byte_size(first.bytes) <= window() ->
+        b.pieces = rest
+        b.flying = [%Piece{first | bytes: ""} | b.flying]
+        taken(&b, String.appended(out, first.bytes))
+
+      _ ->
+        out
+    end
+  end
+
+  fn closed(inout b: Batch, sink out: String) :: Exchange.Next do
+    b.closed = true
+    b.waiting = true
+    {:send, Messages.ready(out)}
+  end
+
+  fn over(inout c: Connection, inout w: Work, inout b: Batch) :: Exchange.Next do
+    let described = b.describing
+
+    if (described), do: kept(&c, b)
+    w.ready = true
+    c.state = w.state
+    if (not Frames.empty?(c.frames)) do
+      let _ = Exchange.unasked(&c)
+    end
+    cond do
+      w.stop != nil ->
+        if (w.stop.sent), do: :over, else: :rest
+
+      b.how == :described ->
+        b.answers = types_of(b, b.uses, 1)
+        :over
+
+      described and not failed?(b) ->
+        b.describing = false
+        put(&b, List.reverse(asking(&b, Request.many(w.request), b.uses, 1, [])))
+        going_on(&c, &w, &b)
+
+      true ->
+        outdated(&c, &w, &b)
+    end
+  end
+
+  # For each question its columns, and in an answer inside, with place 0, the types of its parameters.
+  fn types_of(b: Batch, uses: [Int], place: Int) :: [Answer.Placed] do
+    case uses do
+      [] ->
+        []
+
+      [at | rest] ->
+        let entry = Array.at(b.texts, at).entry
+        let values = Array.from_list(List.map(entry.kinds, fn kind -> %Column{name: "", kind: kind} end))
+        let found: Connection.Reached = case List.find(b.refused, fn one -> refused_at?(one, at) end) do
+          {_, why} -> {:error, why}
+          nil -> {:ok, %Answer{columns: entry.columns, all: [{0, {:ok, %Answer{columns: values}}}]}}
+        end
+
+        [{place, found} | types_of(b, rest, place + 1)]
+    end
+  end
+
+  fn failed?(b: Batch) :: Bool do
+    case b.answers do
+      [{_, {:error, _}} | _] -> b.how == :together
+      _ -> false
+    end
+  end
+
+  fn kept(inout c: Connection, b: Batch) :: :ok do
+    var prepared = c.prepared
+
+    remembered(&prepared, b.texts, 0)
+    c.prepared = prepared
+    :ok
+  end
+
+  fn remembered(inout prepared: Prepared, texts: Array(Prepared.Kept), at: Int) :: :ok do
+    if (at < Array.length(texts)) do
+      let one = Array.at(texts, at)
+
+      # One without a head was never described.
+      if (one.entry.head != "" and Prepared.place(prepared, one.sql, one.names) < 0) do
+        Prepared.kept(&prepared, one.sql, one.names, one.entry)
+      end
+      remembered(&prepared, texts, at + 1)
+    else
+      :ok
+    end
+  end
+
+  # Together, one value that does not fit stops them all before anything is sent.
+  fn asking(inout b: Batch, statements: [Statement], uses: [Int], place: Int, sink done: [Piece]) :: [Piece] do
+    case {statements, uses} do
+      {[first | rest], [at | others]} ->
+        let one = Array.at(b.texts, at)
+
+        case written_for(b, first, at) do
+          {:ok, values} ->
+            let out = if (one.entry.name == ""), do: again(first, one), else: ""
+            let asks = if (b.how == :together) do
+              Messages.bound_among(out, one.entry, values)
+            else
+              Messages.bound(out, one.entry, values)
+            end
+
+            asking(&b, rest, others, place + 1, [%Piece{place: place, text: at, bytes: asks} | done])
+
+          {:error, why} ->
+            b.answers = [{place, {:error, why}} | b.answers]
+            if (b.how == :together), do: [], else: asking(&b, rest, others, place + 1, done)
+        end
+
+      _ ->
+        done
+    end
+  end
+
+  fn again(statement: Statement, one: Prepared.Kept) :: String do
+    Messages.parsed("", "", Statement.numbered(statement, one.sql))
+  end
+
+  fn written_for(b: Batch, statement: Statement, at: Int) :: Result(String, Zypg.Failure) do
+    case List.find(b.refused, fn one -> refused_at?(one, at) end) do
+      {_, why} -> {:error, why}
+      nil -> Parameter.all(statement.values, Array.at(b.texts, at).entry.kinds)
+    end
+  end
+
+  fn refused_at?(one: {Int, Zypg.Failure}, at: Int) :: Bool do
+    let {text, _} = one
+
+    text == at
+  end
+
+  # Forgets statements that are no longer valid. If nothing was kept, the whole batch runs once more.
+  fn outdated(inout c: Connection, inout w: Work, inout b: Batch) :: Exchange.Next do
+    var prepared = c.prepared
+
+    forgotten(&prepared, b, b.answers)
+    let changed = Array.length(prepared.all) < Array.length(c.prepared.all)
+
+    c.prepared = prepared
+    if (changed and b.how == :together and not b.again and w.state == Answer.outside()) do
+      Work.again(&w)
+      b = %Batch{how: :together, texts: Array.new(), again: true}
+      begun(&c, &w, &b, Request.many(w.request))
+    else
+      :over
+    end
+  end
+
+  fn forgotten(inout prepared: Prepared, b: Batch, answers: [Answer.Placed]) :: :ok do
+    case answers do
+      [] ->
+        :ok
+
+      [{place, {:error, why}} | rest] when Fault.outdated?(why) ->
+        let at = List.at(b.uses, place - 1)
+
+        if (at != nil) do
+          let one = Array.at(b.texts, at)
+
+          Prepared.dropped(&prepared, one.sql, one.names)
+        end
+        forgotten(&prepared, b, rest)
+
+      [_ | rest] ->
+        forgotten(&prepared, b, rest)
+    end
+  end
+
+  # What was sent must not be kept either, so this asks for a portal that does not exist, which is always an error.
+  pub fn stopped(inout w: Work) :: Exchange.Next do
+    case w.batch do
+      [] ->
+        :hear
+
+      [batch | _] ->
+        var b = batch
+        let cut = b.pieces != []
+
+        b.cut = cut
+        b.pieces = []
+        let next = if (b.closed) do
+          :hear
+        else
+          closed(&b, if (cut), do: Messages.fetched("", "zypg_stop", 0), else: "")
+        end
+
+        w.batch = [b]
+        next
+    end
+  end
+
+  pub fn heard(inout c: Connection, inout w: Work) :: Exchange.Next do
+    case w.batch do
+      [] ->
+        :hear
+
+      [batch | _] ->
+        var b = batch
+        var frames = c.frames
+        let wrong = read(c.ears, &frames, &w, &b)
+
+        # The next bytes reuse this buffer, so save its rows first.
+        Exchange.rows_kept(&w, frames)
+        c.frames = frames
+        let next = if (wrong == nil), do: going_on(&c, &w, &b), else: {:broken, wrong}
+
+        w.batch = [b]
+        next
+    end
+  end
+
+  # nil, or why the connection is broken.
+  fn read(ears: [Ear], inout f: Frames, inout w: Work, inout b: Batch) :: Zypg.Failure? do
+    case Frames.next(&f) do
+      0 ->
+        nil
+
+      -1 ->
+        {:protocol, Frames.refused(f)}
+
+      # D: a row.
+      68 ->
+        Exchange.kept(&w, f.start - 5, f.stop)
+        read(ears, &f, &w, &b)
+
+      # C: a command is done. I: the text was empty.
+      letter when letter == 67 or letter == 73 ->
+        w.count = if (letter == 67), do: Answer.counted(f.bytes, f.start, f.stop - 1), else: 0
+        Exchange.rows_kept(&w, f)
+        if (b.begins), do: begun_now(&b), else: answered(&w, &b)
+        read(ears, &f, &w, &b)
+
+      # G, H: a COPY would read the next messages as its lines.
+      letter when letter == 71 or letter == 72 ->
+        Exchange.copy()
+
+      # E: an error.
+      69 ->
+        failed(&w, &b, Fault.of(Frames.body(f)))
+        read(ears, &f, &w, &b)
+
+      # Z: the server is ready.
+      90 ->
+        w.state = Octets.byte(f.bytes, f.start)
+        b.waiting = false
+        if (b.how != :together), do: gone(&b)
+        read(ears, &f, &w, &b)
+
+      letter ->
+        let wrong = described(ears, letter, Frames.body(f), &w, &b)
+
+        if (wrong == nil), do: read(ears, &f, &w, &b), else: wrong
+    end
+  end
+
+  fn begun_now(inout b: Batch) :: :ok do
+    b.begins = false
+    :ok
+  end
+
+  fn gone(inout b: Batch) :: :ok do
+    b.flying = List.drop(b.flying, 1)
+    :ok
+  end
+
+  fn answered(inout w: Work, inout b: Batch) :: :ok do
+    case b.flying do
+      [] ->
+        :ok
+
+      [first | _] ->
+        let columns = Array.at(b.texts, first.text).entry.columns
+
+        b.answers = [
+          {first.place, {:ok, %Answer{columns: columns, rows: List.reverse(w.rows), count: w.count}}} | b.answers
+        ]
+        w.rows = []
+        if (b.how == :together), do: gone(&b), else: :ok
+    end
+  end
+
+  # Together, the server skips the rest. Apart, an error may also come after the answer, when the commit fails.
+  fn failed(inout w: Work, inout b: Batch, said: Zypg.Failure) :: :ok do
+    let why = if (b.cut and b.flying == [] and w.stop != nil), do: Work.stopped(w.stop.why), else: said
+
+    w.rows = []
+    Work.failed(&w, why)
+    case b.flying do
+      [] ->
+        b.at_end = why
+        :ok
+
+      [first | _] when b.describing and b.how != :together ->
+        b.refused = [{first.text, why} | b.refused]
+        :ok
+
+      [first | _] ->
+        b.answers = [{first.place, {:error, why}} | without(b.answers, first.place)]
+        if (b.how == :together) do
+          b.flying = []
+          b.pieces = []
+        end
+        :ok
+    end
+  end
+
+  fn without(answers: [Answer.Placed], place: Int) :: [Answer.Placed] do
+    case answers do
+      [{last, _} | rest] when last == place -> rest
+      _ -> answers
+    end
+  end
+
+  fn described(ears: [Ear], letter: Int, body: Binary, inout w: Work, inout b: Batch) :: Zypg.Failure? do
+    case letter do
+      # t: the types of the parameters.
+      116 ->
+        case Answer.kinds(body) do
+          {:error, why} ->
+            why
+
+          {:ok, kinds} ->
+            w.kinds = kinds
+            nil
+        end
+
+      # T: the columns.
+      84 ->
+        case Column.all(body) do
+          {:error, why} ->
+            why
+
+          {:ok, columns} ->
+            known(w.kinds, columns, &b)
+            nil
+        end
+
+      # n: no columns.
+      110 ->
+        known(w.kinds, Array.new(), &b)
+        nil
+
+      # A: a notification.
+      65 ->
+        Ear.passed(ears, body)
+        nil
+
+      # Notices, changed settings, and steps that were done.
+      _ ->
+        nil
+    end
+  end
+
+  fn known(kinds: [Int], sink columns: Array(Column), inout b: Batch) :: :ok do
+    case b.flying do
+      [] ->
+        :ok
+
+      [first | _] ->
+        let one = Array.at(b.texts, first.text)
+        let seen = %Prepared.Entry{one.entry | kinds: kinds, columns: columns}
+
+        b.texts = Array.set(b.texts, first.text, %Prepared.Kept{one | entry: Messages.ready_to_ask(seen, "", 0)})
+        if (b.how == :together), do: gone(&b), else: :ok
+    end
+  end
+
+  pub fn reached(w: Work) :: Connection.Reached do
+    case w.batch do
+      [] -> {:error, :gone}
+      [b | _] -> answers(b, if (w.stop == nil), do: nil, else: w.stop.why)
+    end
+  end
+
+  fn answers(b: Batch, why: Work.Why?) :: Connection.Reached do
+    let all = List.sort_by(b.answers, fn one -> place_of(one) end)
+    let whole = List.length(all) == List.length(b.uses)
+
+    cond do
+      b.at_end != nil -> {:error, b.at_end}
+      why == nil -> {:ok, %Answer{columns: Array.new(), all: all}}
+      why == :large -> {:error, :answer_too_large}
+      b.how == :described or (b.how == :together and (not whole or failed?(b))) -> {:error, Work.stopped(why)}
+      true -> {:ok, %Answer{columns: Array.new(), all: told(all, 1, List.length(b.uses), Work.stopped(why))}}
+    end
+  end
+
+  fn place_of(one: Answer.Placed) :: Int do
+    let {place, _} = one
+
+    place
+  end
+
+  # A question that was stopped or has no answer gets the reason of the stop.
+  fn told(all: [Answer.Placed], place: Int, last: Int, stopped: Zypg.Failure) :: [Answer.Placed] do
+    case all do
+      _ when place > last -> []
+
+      [{at, {:error, why}} | rest] when at == place and Work.canceled?(why) ->
+        [{at, {:error, stopped}} | told(rest, place + 1, last, stopped)]
+
+      [{at, found} | rest] when at == place -> [{at, found} | told(rest, place + 1, last, stopped)]
+
+      _ -> [{place, {:error, stopped}} | told(all, place + 1, last, stopped)]
+    end
+  end
+end
